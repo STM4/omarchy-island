@@ -1,0 +1,31 @@
+#!/bin/bash
+# Usage: hypr workspaces | hypr window  -> l'état courant, puis une ligne à chaque événement Hyprland utile
+
+source "$(command -v hypr-minimize)" # icon_for
+
+workspaces() {
+  hyprctl workspaces -j | jq -c --argjson f "$(hyprctl activeworkspace -j | jq .id)" '
+    [.[] | select(.id > 0 and .windows > 0) | .id] as $occ
+    | [range(1; ([5, $f, ($occ | max // 0)] | max) + 1)
+       | . as $i
+       | {id: $i, state: (if $i == $f then "focused" elif any($occ[]; . == $i) then "occupied" else "empty" end)}]'
+}
+# {"title": "…", "icon": "󰈹"} pour la fenêtre active
+window() {
+  local class title
+  IFS=$'\x1f' read -r class title < <(hyprctl activewindow -j | jq -r '[.class // "", (.title // "" | gsub("\n"; " "))] | join("\u001f")')
+  jq -nc --arg title "$title" --arg icon "$([[ -n $class ]] && icon_for "$class")" '{$title, $icon}'
+}
+
+case $1 in
+  # ">>" : sans lui "workspace" attrapait aussi "workspacev2" (idem activewindow, windowtitle…), chaque événement comptait double
+  workspaces) pattern='^(workspace|createworkspace|destroyworkspace|openwindow|closewindow|movewindow|focusedmon)>>' ;;
+  window) pattern='^(activewindow|windowtitle|closewindow)>>' ;;
+  *) exit 1 ;;
+esac
+
+$1
+# "|| exit" : lecteur parti (barre rechargée, shell redémarré), jq meurt de SIGPIPE mais la boucle continuait
+# indéfiniment avec socat ; en sortant, grep puis socat prennent le SIGPIPE à leur tour.
+socat -U - "UNIX-CONNECT:$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" |
+  grep --line-buffered -E "$pattern" | while read -r _; do $1 || exit; done

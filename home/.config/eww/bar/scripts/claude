@@ -1,0 +1,44 @@
+#!/bin/bash
+# JSON pour le widget Claude : limites du forfait (endpoint interne utilisé par /usage de Claude Code,
+# non documenté) + tokens Claude Code de ce PC (transcriptions ~/.claude/projects).
+cred=~/.claude/.credentials.json
+plan=$(jq -r '.claudeAiOauth.subscriptionType // "" | (.[:1] | ascii_upcase) + .[1:]' $cred 2>/dev/null)
+# Cache partagé entre la barre et la fenêtre détachée : l'endpoint répond 429 si on l'appelle trop souvent.
+# En cas d'échec (429, ou 401 si le jeton a expiré : Claude Code le renouvelle à son prochain lancement),
+# on garde la dernière réponse et on attend 5 min avant de réessayer.
+cache=~/.cache/eww-claude-usage.json
+if [[ ! -e $cache || -n $(find $cache -mmin +4) ]]; then
+  new=$(curl -sf -m 10 https://api.anthropic.com/api/oauth/usage \
+    -H "Authorization: Bearer $(jq -r .claudeAiOauth.accessToken $cred 2>/dev/null)" \
+    -H "anthropic-beta: oauth-2025-04-20") && echo "$new" > $cache || touch $cache
+fi
+usage=$(cat $cache 2>/dev/null); [[ -n $usage ]] || usage='{}'
+
+# Heure locale de réinitialisation : "22:19" (session), "sam. 01:59" (semaine)
+reset() {
+  [[ -z $1 || $1 == null ]] && return
+  local j=(dim. lun. mar. mer. jeu. ven. sam.)
+  if [[ $2 == week ]]; then echo "${j[$(date -d "$1" +%w)]} $(date -d "$1" +%H:%M)"; else date -d "$1" +%H:%M; fi
+}
+sr=$(reset "$(jq -r '.five_hour.resets_at' <<<"$usage")")
+wr=$(reset "$(jq -r '.seven_day.resets_at' <<<"$usage")" week)
+
+# Tokens dédoublonnés par message (Claude Code réécrit le même message plusieurs fois)
+today=$(date +%F); week=$(date -d '6 days ago' +%F)
+tokens=$(find ~/.claude/projects -name '*.jsonl' -mtime -7 -print0 | xargs -0r cat |
+  jq -c --arg t "$today" --arg w "$week" -n '
+    def fmt: if . >= 1e6 then "\(. / 1e5 | floor / 10)M" elif . >= 1e3 then "\(. / 1e2 | floor / 10)k" else tostring end;
+    def sum: {in: (map(.input_tokens + (.cache_creation_input_tokens // 0)) | add // 0 | fmt),
+              out: (map(.output_tokens) | add // 0 | fmt),
+              cache: (map(.cache_read_input_tokens // 0) | add // 0 | fmt)};
+    [inputs | select(.message.usage? and .timestamp? and .timestamp[:10] >= $w)
+      | {id: .message.id, day: .timestamp[:10]} + .message.usage]
+    | unique_by(.id)
+    | {tk_today: (map(select(.day == $t)) | sum), tk_week: sum}' 2>/dev/null)
+[[ -n $tokens ]] || tokens='{"tk_today":{"in":"0","out":"0","cache":"0"},"tk_week":{"in":"0","out":"0","cache":"0"}}'
+
+jq -c -n --argjson u "$usage" --argjson tk "$tokens" --arg plan "$plan" --arg sr "$sr" --arg wr "$wr" '{
+  ok: ($u.five_hour != null), plan: $plan,
+  session: ($u.five_hour.utilization // 0 | round), session_reset: $sr,
+  week: ($u.seven_day.utilization // 0 | round), week_reset: $wr
+} + $tk'

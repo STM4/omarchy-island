@@ -1,0 +1,45 @@
+#!/bin/bash
+# Usage: desk-save [N] — sauvegarde position, taille et commande des fenêtres du bureau N (défaut : bureau courant)
+# dans ~/.config/hypr/deskN.layout (terminaux foot + panneaux eww). Relancé par desk-restore, placé par ~/.config/hypr/desks.lua.
+# Autres applis (firefox, discord…) : titre app:<classe>, relancées avec la commande de leur processus.
+# ponytail: coordonnées globales = locales car un seul écran en 0,0.
+ws=${1:-$(hyprctl activeworkspace -j | jq .id)}
+out=~/.config/hypr/desk$ws.layout
+prev=$(cat "$out" 2>/dev/null)
+# Les terminaux déjà restaurés gardent leur titre deskN-term-K (identité stable d'une sauvegarde à l'autre) ;
+# les nouveaux prennent les numéros suivants
+n=$(hyprctl clients -j | jq --arg p "desk$ws-term-" '[.[].initialTitle | select(startswith($p)) | ltrimstr($p) | tonumber?] | max // 0')
+layout=$(hyprctl clients -j | jq -r --argjson ws "$ws" '.[] | select(.workspace.id == $ws) | [.class, .initialTitle, .pid, .at[0], .at[1], .size[0], .size[1]] | @tsv' |
+  while IFS=$'\t' read -r class title pid x y w h; do
+    cmd=
+    case $class in
+      foot)
+        [[ $title == desk$ws-term-* ]] || title=desk$ws-term-$((++n))
+        shell=$(pgrep -P "$pid" | head -1)
+        child=$(pgrep -P "$shell" | head -1)
+        [ -n "$child" ] && cmd=$(tr '\0' ' ' < "/proc/$child/cmdline")
+        # Programme arrêté entre-temps (cava tué par une relance de PipeWire…) : commande de la sauvegarde précédente
+        [ -z "$cmd" ] && cmd=$(awk -F'\t' -v t="$title" '$1 == t { print $6 }' <<<"$prev")
+        ;;
+      Eww) ;;
+      *)
+        # shortcut: une seule fenêtre par appli et par bureau (même titre app:<classe>), à revoir si besoin de plusieurs
+        title=app:$class
+        [[ " ${seen[*]} " == *" $title "* ]] && continue
+        seen+=("$title")
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+        ;;
+    esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$title" "$x" "$y" "$w" "$h" "${cmd% }"
+  done)
+# Bureau vide (clic par erreur) : on garde l'ancienne sauvegarde plutôt que l'écraser
+if [ -z "$layout" ]; then
+  notify-send "Bureau $ws vide" "Rien à sauvegarder, sauvegarde précédente conservée"
+  exit 1
+fi
+printf '%s\n' "$layout" > "$out"
+msg="Bureau $ws sauvegardé ($(wc -l < "$out") fenêtres)"
+echo "$msg dans $out"
+cat "$out"
+notify-send "$msg"
+hyprctl reload >/dev/null

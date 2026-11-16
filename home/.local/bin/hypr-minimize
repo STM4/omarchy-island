@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Minimiser vers la barre des tâches (dock) pour Hyprland.
+#
+#   hypr-minimize            minimise la fenêtre active
+#   hypr-minimize restore    restaure la dernière fenêtre minimisée (ou celle dont on donne l'adresse)
+#   hypr-minimize list       affiche les fenêtres minimisées et restaure celle choisie
+#   hypr-minimize daemon     restaure automatiquement une fenêtre minimisée
+#                            dès qu'elle reçoit le focus (clic dans le dock)
+#
+# Les fenêtres minimisées sont rangées dans le workspace caché "special:minimized".
+
+WS="special:minimized"
+
+move() { # move <adresse> <workspace>
+  hyprctl dispatch "hl.dsp.window.move({ workspace = \"$2\", follow = false, window = \"address:$1\" })" >/dev/null
+}
+
+current_ws() {
+  hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id'
+}
+
+restore() { # restore <adresse>
+  move "$1" "$(current_ws)"
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$1\" })" >/dev/null
+}
+
+# Glyphe Nerd Font selon la classe de la fenêtre.
+icon_for() {
+  local c="${1,,}"
+  case "$c" in
+    *discord*)                         printf '\Uf066f' ;;
+    *youtube*)                         printf '\Uf05c3' ;;
+    *whatsapp*)                        printf '\Uf05a3' ;;
+    *github*)                          printf '\Uf02a4' ;;
+    *chatgpt*|*claude*|*grok*)         printf '\Uf06a9' ;;
+    *mail*|*hey.com*)                  printf '\Uf01ee' ;;
+    *spotify*)                         printf '\Uf04c7' ;;
+    *firefox*|*zen*|*librewolf*)       printf '\Uf0239' ;;
+    *chrom*|*brave*)                   printf '\Uf02af' ;;
+    foot|*alacritty*|*kitty*|*ghostty*|*terminal*) printf '\Uf018d' ;;
+    *code*|*cursor*|*zed*|*nvim*)      printf '\Uf0a1e' ;;
+    *nautilus*|*files*|*thunar*)       printf '\Uf024b' ;;
+    *steam*)                           printf '\Uf04d3' ;;
+    *obsidian*|*typora*|*notes*)       printf '\Uf082e' ;;
+    *libreoffice*|*office*)            printf '\Uf0219' ;;
+    *mpv*|*vlc*|*video*)               printf '\Uf040a' ;;
+    *imv*|*image*|*gimp*|*krita*)      printf '\Uf02e9' ;;
+    *signal*|*telegram*|*slack*)       printf '\Uf0361' ;;
+    *)                                 printf '\Uf08c6' ;;
+  esac
+}
+
+# Nom lisible : "chrome-discord.com__channels-Default" -> "discord.com".
+app_name() {
+  local c="$1"
+  if [[ $c == chrome-* ]]; then
+    c="${c#chrome-}"; c="${c%%__*}"; c="${c%-Default}"
+  else
+    c="${c##*.}"  # org.gnome.Nautilus -> Nautilus
+  fi
+  printf '%s' "${c^}"
+}
+
+# Sourcé (barre eww) : on ne garde que les fonctions
+[[ ${BASH_SOURCE[0]} != "$0" ]] && return
+
+case "${1:-minimize}" in
+  minimize)
+    addr=$(hyprctl activewindow -j | jq -r '.address // empty')
+    [ -n "$addr" ] && move "$addr" "$WS"
+    ;;
+  restore)
+    addr=${2:-$(hyprctl clients -j | jq -r --arg ws "$WS" \
+      '[.[] | select(.workspace.name == $ws)] | sort_by(.focusHistoryID) | .[0].address // empty')}
+    [ -n "$addr" ] && restore "$addr"
+    ;;
+  list)
+    labels=() addrs=()
+    while IFS=$'\t' read -r addr class title; do
+      label="$(icon_for "$class")"$'\t'"${title:-$class}"$'\t'"$(app_name "$class")"
+      # Rend chaque ligne unique pour retrouver la fenêtre choisie.
+      n=1 base="$label"
+      while printf '%s\n' "${labels[@]}" | grep -qxF -- "$label"; do
+        n=$((n + 1)); label="$base #$n"
+      done
+      labels+=("$label") addrs+=("$addr")
+    done < <(hyprctl clients -j | jq -r --arg ws "$WS" \
+      '[.[] | select(.workspace.name == $ws)] | sort_by(.focusHistoryID) | .[]
+       | [.address, .class, (.title | gsub("\t"; " "))] | @tsv')
+
+    if (( ${#labels[@]} == 0 )); then
+      notify-send -a "Minimize" "Aucune fenêtre minimisée"
+      exit 0
+    fi
+    choice=$(omarchy-menu-select "Fenêtres minimisées" "${labels[@]}" -- --width 600) || exit 0
+    for i in "${!labels[@]}"; do
+      [ "${labels[$i]#*$'\t'}" = "$choice" ] && restore "${addrs[$i]}" && break
+    done
+    ;;
+  daemon)
+    sock="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+    socat -U - "UNIX-CONNECT:$sock" | while IFS= read -r line; do
+      [[ $line == activewindowv2\>\>* ]] || continue
+      addr="0x${line#activewindowv2>>}"
+      ws=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | .workspace.name')
+      [ "$ws" = "$WS" ] || continue
+      # La fenêtre a reçu le focus (clic dans le dock) : on la ramène.
+      restore "$addr"
+    done
+    ;;
+  *)
+    echo "usage: hypr-minimize [minimize|restore|list|daemon]" >&2
+    exit 1
+    ;;
+esac

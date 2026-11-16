@@ -1,0 +1,103 @@
+#!/bin/bash
+# Usage: network               -> {"wifi": [{id, ssid, signal, secure, active, known}], "bt_on": bool, "bt": [{mac, name, connected, battery}]}
+#        network status        -> connexion active : {type, ssid, signal, icon, ip, rx, tx} ; type = wifi | eth
+#        network speed         -> flux {down, up} en octets/s, chaque seconde
+#        network scan          -> relance un scan wifi + bluetooth (20 s) en arrière-plan
+#        network ask <id>      -> ouvre la saisie du mot de passe pour ce réseau
+#        network connect <id> [-]  -> connexion ; "-" lit le mot de passe sur stdin
+#        network forget <id>   -> supprime le profil NetworkManager de ce réseau
+#        network bt <mac>      -> connecte ou déconnecte cet appareil
+# id = SSID en base64 : eww n'échappe rien dans ses commandes, un ' ou un $ dans un SSID cassait la connexion.
+
+EWW="eww -c $HOME/.config/eww/bar"
+# Interface de la route par défaut (vide = hors ligne) : le câble passe devant le Wi-Fi quand les deux sont branchés
+route_dev() { ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p'; }
+btctl() { timeout 2 bluetoothctl "$@" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; } # bluetoothctl colore sa sortie même hors terminal
+
+case $1 in
+  status)
+    dev=$(route_dev)
+    if [[ $dev == en* ]]; then
+      # Filaire : rx/tx = vitesse négociée du lien en Mb/s
+      read -r link < /sys/class/net/$dev/speed
+      ip=$(ip -4 -br addr show "$dev" | awk '{ sub(/\/.*/, "", $3); print $3 }')
+      jq -nc --arg ip "$ip" --argjson link "${link:-0}" '{type: "eth", ssid: "Ethernet", signal: 100, $ip, rx: $link, tx: $link, icon: "󰈀"}'
+      exit
+    fi
+    # Connexion Wi-Fi active pour la barre : {ssid, signal, icon, ip, rx, tx} ; ssid vide = déconnecté. rx/tx = débit du lien en Mb/s
+    IFS=: read -r signal ssid < <(nmcli -t -e no -f ACTIVE,SIGNAL,SSID dev wifi list --rescan no | sed -n 's/^yes://p')
+    read -r rx tx < <(iw dev wlp7s0 link | awk '/rx bitrate/ { rx = $3 } /tx bitrate/ { tx = $3 } END { print rx + 0, tx + 0 }')
+    ip=$(ip -4 -br addr show wlp7s0 | awk '{ sub(/\/.*/, "", $3); print $3 }')
+    jq -nc --arg ssid "$ssid" --argjson signal "${signal:-0}" --arg ip "$ip" --argjson rx "$rx" --argjson tx "$tx" '
+      {type: "wifi", $ssid, $signal, $ip, $rx, $tx,
+       icon: (if $ssid == "" then "󰤮" elif $signal > 75 then "󰤨" elif $signal > 50 then "󰤥" elif $signal > 25 then "󰤢" else "󰤟" end)}'
+    exit ;;
+  speed)
+    # Débits de l'interface active en octets/s, une ligne JSON par seconde (EWW_NET reste bloqué à 0 sous eww 0.5)
+    rx=0 tx=0 last=
+    while sleep 1; do
+      dev=$(route_dev); d=/sys/class/net/${dev:-wlp7s0}/statistics
+      read -r rx2 < $d/rx_bytes; read -r tx2 < $d/tx_bytes
+      # Changement d'interface : on repart de zéro au lieu d'afficher un écart entre deux compteurs
+      [[ $dev == "$last" ]] && echo "{\"down\": $((rx2 - rx)), \"up\": $((tx2 - tx))}" || echo '{"down": 0, "up": 0}'
+      rx=$rx2 tx=$tx2 last=$dev
+    done ;;
+  scan)
+    nmcli dev wifi rescan 2>/dev/null
+    timeout 2 bluetoothctl show | grep -q 'Powered: yes' && setsid -f bluetoothctl --timeout 20 scan on >/dev/null 2>&1
+    exit 0 ;;
+  ask)
+    $EWW update wifi_pending="$2" wifi_pending_name="$(base64 -d <<<"$2")" && $EWW open wifi_pass
+    exit ;;
+  connect)
+    ssid=$(base64 -d <<<"$2")
+    [[ $3 == - ]] && IFS= read -r pw
+    if nmcli -w 25 dev wifi connect "$ssid" ${pw:+password "$pw"} >/dev/null 2>&1; then
+      notify-send 'Wi-Fi' "Connecté à $ssid"
+    else
+      notify-send 'Wi-Fi' "Échec de connexion à $ssid"
+    fi
+    exit ;;
+  forget)
+    ssid=$(base64 -d <<<"$2")
+    nmcli con delete id "$ssid" >/dev/null 2>&1 && notify-send 'Wi-Fi' "$ssid oublié" || notify-send 'Wi-Fi' "Impossible d'oublier $ssid"
+    exit ;;
+  bt)
+    name=$(btctl info "$2" | sed -n 's/^\s*Name: //p')
+    if btctl info "$2" | grep -q 'Connected: yes'; then
+      bluetoothctl disconnect "$2" >/dev/null
+    else
+      bluetoothctl --timeout 15 pair "$2" >/dev/null 2>&1; bluetoothctl trust "$2" >/dev/null 2>&1
+      bluetoothctl --timeout 15 connect "$2" >/dev/null 2>&1 || notify-send 'Bluetooth' "Échec de connexion à ${name:-$2}"
+    fi
+    exit ;;
+esac
+
+# Un SSID par ligne (le plus fort des points d'accès), triés par signal, sans les réseaux cachés
+# known = un profil NetworkManager porte ce nom (nmtui/nmcli nomment le profil d'après le SSID)
+known=$(nmcli -t -f NAME,TYPE con show | awk -F: '$2 == "802-11-wireless" { print $1 }' | jq -Rsc 'split("\n")')
+wifi=$(nmcli -t -f IN-USE,SIGNAL,SECURITY,SSID dev wifi list --rescan no | jq -Rsc --argjson known "$known" '
+  [split("\n")[] | select(. != "") | split(":")
+   | {active: (.[0] == "*"), signal: (.[1] | tonumber), secure: (.[2] != ""), ssid: (.[3:] | join(":") | gsub("\\\\"; ""))}
+   | .known = (.ssid as $s | $known | index($s) != null)
+   | .id = (.ssid | @base64)
+   | select(.ssid != "")]
+  | group_by(.ssid) | map(max_by(.signal) + {active: any(.[]; .active)})
+  | sort_by(-.signal) | .[:8]')
+
+devices() { btctl devices $1 | awk '/^Device/ { print $2 }'; }
+connected=$(devices Connected)
+# Batterie des appareils connectés, quand ils la remontent à BlueZ ("Battery Percentage: 0x46 (70)")
+battery=$(for mac in $connected; do
+  btctl info "$mac" | sed -n "s/.*Battery Percentage: .*(\([0-9]*\)).*/$mac \1/p"
+done | jq -Rsc '[split("\n")[] | select(. != "") | split(" ") | {(.[0]): (.[1] | tonumber)}] | add // {}')
+# Appareils sans nom (nom = MAC) ignorés : rien à afficher d'utile
+bt=$(btctl devices | awk '/^Device/ { mac = $2; $1 = $2 = ""; sub(/^ +/, ""); print mac "\t" $0 }' |
+  jq -Rsc --arg con "$connected" --argjson bat "$battery" '
+    [split("\n")[] | select(. != "") | split("\t") | {mac: .[0], name: .[1], connected: (.[0] as $m | $con | contains($m))}
+     | .battery = ($bat[.mac] // -1)
+     | select(.name != (.mac | gsub(":"; "-")))]
+    | sort_by(.connected | not)')
+
+bt_on=$(btctl show | grep -q 'Powered: yes' && echo true || echo false)
+jq -nc --argjson wifi "$wifi" --argjson bt "${bt:-[]}" --argjson bt_on "$bt_on" '{$wifi, $bt_on, $bt}'

@@ -1,0 +1,90 @@
+#!/bin/bash
+# JSON pour l'onglet Apps de l'îlot (~/.config/omarchy/bar/modules/IslandPanel.qml) :
+#   {"apps": [{id, name, icon} | {folder, apps: [{id, name, icon}]}], "games": [{id, name, icon, cover}]}
+# apps  : favoris de ~/.config/omarchy/island-apps.txt, dans l'ordre : un id de fichier .desktop par ligne,
+#         ou un dossier « @Nom|id1|id2… » (# = commentaire) ; créé avec une sélection par défaut s'il n'existe pas,
+#         les ids introuvables sont ignorés.
+# games : raccourcis .desktop de catégorie Game ; ceux de Steam (steam://rungameid/N) prennent leur jaquette
+#         (library_capsule.jpg du cache Steam) et sont triés du plus récemment joué (LastPlayed de appmanifest_N.acf).
+# id = nom du .desktop sans extension, lancé par l'îlot avec « uwsm-app -- gtk-launch <id>.desktop ».
+#   apps add ID | apps remove ID -> ajoute (à la fin) ou retire un favori (boutons de l'onglet Apps)
+#   apps folder-new NOM | folder-rename NOM NOUVEAU | folder-add NOM ID | folder-remove NOM ID
+#   apps folder-delete NOM -> dossiers (folder-add retire l'appli des favoris hors dossier ;
+#                             folder-delete remet les applis du dossier en favoris)
+FAV=~/.config/omarchy/island-apps.txt
+STEAM=~/.local/share/Steam
+DIRS=(~/.local/share/applications /usr/share/applications /var/lib/flatpak/exports/share/applications)
+
+[[ -f $FAV ]] || cat >"$FAV" <<'EOF'
+# Favoris de l'onglet Apps de l'îlot : un id de fichier .desktop par ligne (sans .desktop), dans l'ordre d'affichage.
+# Les ids se trouvent dans ~/.local/share/applications et /usr/share/applications.
+firefox
+org.gnome.Nautilus
+foot
+spotify
+discord
+steam
+obsidian
+com.obsproject.Studio
+org.kde.kdenlive
+com.github.PintaProject.Pinta
+WhatsApp
+YouTube
+EOF
+
+case $1 in
+  add) [[ $2 ]] && ! grep -qxF -- "$2" "$FAV" && echo "$2" >>"$FAV"; exit 0 ;;
+  remove) grep -vxF -- "$2" "$FAV" >"$FAV.tmp"; mv "$FAV.tmp" "$FAV"; exit 0 ;;
+  folder-new) name=${2//|/}; [[ $name ]] && echo "@$name|" >>"$FAV"; exit 0 ;;
+  folder-*)
+    # Une ligne de dossier = « @Nom|id1|id2 » ; le | est interdit dans les noms
+    awk -v op="$1" -v name="$2" -v arg="${3//|/}" -F'|' '
+      op == "folder-add" && $0 == arg { next }  # l appli quitte les favoris hors dossier
+      /^@/ && substr($1, 2) == name {
+        n = 0
+        for (i = 2; i <= NF; i++) if ($i != "" && !(op == "folder-remove" && $i == arg)) ids[++n] = $i
+        if (op == "folder-delete") { for (i = 1; i <= n; i++) back = back ids[i] "\n"; next }
+        if (op == "folder-add") { for (i = 1; i <= n; i++) if (ids[i] == arg) arg = ""; if (arg != "") ids[++n] = arg }
+        out = "@" (op == "folder-rename" && arg != "" ? arg : name) "|"
+        for (i = 1; i <= n; i++) out = out (i > 1 ? "|" : "") ids[i]
+        print out
+        next
+      }
+      { print }
+      END { printf "%s", back }' "$FAV" >"$FAV.tmp" && mv "$FAV.tmp" "$FAV"
+    exit 0 ;;
+esac
+
+desktop_file() { local d; for d in "${DIRS[@]}"; do [[ -f $d/$1.desktop ]] && { echo "$d/$1.desktop"; return; }; done; }
+field() { sed -n "/^\[Desktop Entry\]/,/^\[/{s/^$1=//p}" "$2" | head -1; }
+entry() { jq -nc --arg id "$1" --arg name "$(field Name "$2")" --arg icon "$(field Icon "$2")" --arg cover "${3:-}" --argjson last "${4:-0}" \
+  '{$id, $name, $icon, $cover, $last}'; }
+
+apps=$(grep -v '^\s*\(#\|$\)' "$FAV" | while IFS= read -r line; do
+  if [[ $line == @* ]]; then
+    name=${line%%|*}
+    IFS='|' read -ra ids <<<"${line#*|}"
+    for id in "${ids[@]}"; do
+      [[ $id ]] && f=$(desktop_file "$id") && [[ $f ]] && entry "$id" "$f"
+    done | jq -sc --arg name "${name#@}" '{folder: $name, apps: .}'
+  else
+    f=$(desktop_file "$line") && [[ $f ]] && entry "$line" "$f"
+  fi
+done | jq -sc '.')
+
+# Bibliothèques Steam (libraryfolders.vdf) pour retrouver les appmanifest
+libs=$(sed -n 's/^\s*"path"\s*"\(.*\)"/\1/p' "$STEAM/steamapps/libraryfolders.vdf" 2>/dev/null)
+games=$(grep -l '^Categories=.*Game' ~/.local/share/applications/*.desktop 2>/dev/null | while read -r f; do
+  id=$(basename "$f" .desktop) cover= last=0
+  appid=$(sed -n 's|^Exec=steam steam://rungameid/\([0-9]*\).*|\1|p' "$f")
+  if [[ $appid ]]; then
+    cover=$(find "$STEAM/appcache/librarycache/$appid" \( -name library_capsule.jpg -o -name library_600x900.jpg \) 2>/dev/null | head -1)
+    for l in $libs; do
+      m=$l/steamapps/appmanifest_$appid.acf
+      [[ -f $m ]] && { last=$(sed -n 's/^\s*"LastPlayed"\s*"\([0-9]*\)"/\1/p' "$m"); break; }
+    done
+  fi
+  entry "$id" "$f" "$cover" "${last:-0}"
+done | jq -sc 'sort_by(-.last, .name)')
+
+jq -nc --argjson apps "${apps:-[]}" --argjson games "${games:-[]}" '{$apps, $games}'

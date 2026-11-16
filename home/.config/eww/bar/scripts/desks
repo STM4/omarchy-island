@@ -1,0 +1,13 @@
+#!/bin/bash
+# JSON pour le panneau bureaux : [{id, focused, open, saved, date}] — bureaux 1 à 5, plus ceux occupés ou sauvegardés
+# (10 max, comme ~/.config/hypr/desks.lua). open : fenêtres ouvertes ; saved : fenêtres dans ~/.config/hypr/deskN.layout.
+saved=$(for f in ~/.config/hypr/desk*.layout; do
+  [ -f "$f" ] || continue
+  n=${f##*/desk}
+  printf '%s\t%s\t%s\n' "${n%.layout}" "$(wc -l < "$f")" "$(date -r "$f" '+%d/%m à %H:%M')"
+done | jq -Rsc '[split("\n")[] | select(. != "") | split("\t") | {id: (.[0] | tonumber), saved: (.[1] | tonumber), date: .[2]}]')
+hyprctl clients -j | jq -c --argjson f "$(hyprctl activeworkspace -j | jq .id)" --argjson s "$saved" '
+  [.[].workspace.id | select(. > 0)] as $occ
+  | [range(1; ([[5, $f] + $occ + [$s[].id] | max, 10] | min) + 1)
+     | . as $i | (first($s[] | select(.id == $i)) // {saved: 0, date: ""}) as $d
+     | {id: $i, focused: ($i == $f), open: ([$occ[] | select(. == $i)] | length), saved: $d.saved, date: $d.date}]'

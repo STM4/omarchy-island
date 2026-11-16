@@ -1,0 +1,13 @@
+# Favoris de l'onglet Apps de l'îlot : un id de fichier .desktop par ligne (sans .desktop), dans l'ordre d'affichage.
+# Les ids se trouvent dans ~/.local/share/applications et /usr/share/applications.
+firefox
+org.gnome.Nautilus
+foot
+spotify
+discord
+steam
+obsidian
+com.obsproject.Studio
+org.kde.kdenlive
+com.github.PintaProject.Pinta
+@Jeux|nx2navi-ocarina|Kerbal Space Program|Assassin's Creed Black Flag Resynced|HELLDIVERS 2|rsi launcher.exe|r2modman|HITMAN World of Assassination|ULTRAKILL|X4 Foundations|Sea of Thieves|Overwatch|No Man's Sky|Void Crew

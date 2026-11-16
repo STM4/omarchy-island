@@ -1,0 +1,18 @@
+#!/bin/bash
+# Usage: notifs [seen] — notifications de l'îlot (~/.config/omarchy/bar/modules/cc-island.qml).
+#   sans argument : {"n": arrivées depuis le dernier « seen », "dnd": true|false,
+#                    "list": [{app, summary, body, glyph, time (s)}] du plus récent au plus ancien}
+#   seen : marque tout comme vu (à l'ouverture du panneau)
+# L'historique de satoum.notifications = un fichier par notification sortie de l'écran (10 max),
+# nommé <timestamp ms>-<id>.json.
+dir=~/.local/state/omarchy/notifications/history
+seen=~/.cache/island-notifs-seen
+if [[ $1 == seen ]]; then
+  exec touch "$seen"
+fi
+[[ -e $seen ]] || touch "$seen"
+n=$(find "$dir" -name '*.json' -newer "$seen" 2>/dev/null | wc -l)
+dnd=$(jq -r '.dnd == true' ~/.local/state/omarchy/notifications.json 2>/dev/null || echo false)
+list=$(printf '%s\n' "$dir"/*.json | sort -r | xargs -r cat 2>/dev/null |
+  jq -sc '[.[] | {app, summary, body, glyph, time: (.timestamp / 1000 | floor)}]' 2>/dev/null)
+echo "{\"n\":$n,\"dnd\":$dnd,\"list\":${list:-[]}}"

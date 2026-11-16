@@ -1,0 +1,27 @@
+#!/bin/bash
+# Disques de l'onglet Performance de l'îlot : une ligne JSON par seconde,
+#   [{name, model, size, used, total, mounts, read, write}] (octets ; read / write en octets par seconde)
+# used / total : systèmes de fichiers montés du disque (partitions, LUKS…), relus toutes les 30 s ;
+# total = 0 : rien de monté. Débits : secteurs lus / écrits de /proc/diskstats (512 octets) d'une seconde à l'autre.
+usage() {
+  lsblk -bJ -o NAME,TYPE,MODEL,SIZE,FSSIZE,FSUSED,MOUNTPOINTS | jq -c '
+    [.blockdevices[] | select(.type == "disk" and (.name | test("^(zram|loop)") | not))
+     | {name, model: ((.model // .name) | gsub("^\\s+|\\s+$"; "")), size: (.size | tonumber),
+        fs: [.. | objects | select(.fssize != null and ((.mountpoints // []) | map(select(. != null)) | length) > 0)]}
+     | {name, model, size,
+        used: ([.fs[].fsused | tonumber] | add // 0), total: ([.fs[].fssize | tonumber] | add // 0),
+        mounts: ([.fs[].mountpoints[] | select(. != null)] | sort_by(length) | .[:3])}]'
+}
+
+declare -A pr pw
+i=0
+while :; do
+  (( i++ % 30 )) || u=$(usage)
+  speeds=""
+  while read -r d r w; do
+    speeds+="\"$d\":{\"read\":$(( (r - ${pr[$d]:-$r}) * 512 )),\"write\":$(( (w - ${pw[$d]:-$w}) * 512 ))},"
+    pr[$d]=$r pw[$d]=$w
+  done < <(awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+)$/ { print $3, $6, $10 }' /proc/diskstats)
+  jq -c --argjson s "{${speeds%,}}" 'map(. + ($s[.name] // {read: 0, write: 0}))' <<<"$u" || exit
+  sleep 1
+done

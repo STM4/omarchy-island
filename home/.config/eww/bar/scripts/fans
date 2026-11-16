@@ -1,0 +1,67 @@
+#!/bin/bash
+# Ventilateurs du panneau perf.
+#   fans                → [{"pwm": "/sys/class/hwmon/hwmon11/pwm1", "label": "Pompe AIO", "rpm": 1351, "pct": 35, "ctl": true, "auto": false}, …]
+#   fans set PWM PCT    → règle un canal (PWM = chemin donné par la liste)
+#   fans all PCT        → règle tous les canaux affichés (profils)
+#   fans auto           → rend aux canaux passés en manuel leur mode auto d'origine (courbes BIOS de la carte mère)
+# "ctl" vaut false sans la règle udev ~/.config/eww/bar/99-fans.rules (pwm* en root:root 644).
+# Ventilos de la carte mère : module nct6775 (puce NCT6799D), chargé au boot par /etc/modules-load.d/nct6775.conf.
+# ponytail: consigne fixe perdue au reboot ; les canaux NZXT USB n'ont pas de mode auto (fancontrol/coolercontrol si besoin).
+
+MIN=20                                  # plancher en % : la pompe et les ventilos du radiateur ne doivent jamais s'arrêter
+STATE=${XDG_RUNTIME_DIR:-/tmp}/eww-fans # mode auto d'origine des canaux passés en manuel, vidé au reboot comme les consignes
+
+# Canaux affichés, un par ligne : "fanN_input pwmN nom_hwmon"
+channels() {
+  local f d n name
+  for f in /sys/class/hwmon/hwmon*/fan[0-9]_input; do
+    d=${f%/*} n=${f#*/fan} n=${n%%_*}
+    name=$(<"$d/name")
+    # Prises vides. ponytail: côté carte mère « vide » = 0 tr/min, un ventilo arrêté par sa courbe disparaît aussi
+    [[ $name == nzxtsmart2 && $(<"$d/pwm${n}_enable") == 0 ]] && continue
+    [[ $name == nct* && $(<"$f") == 0 ]] && continue
+    echo "$f $d/pwm$n $name"
+  done
+}
+
+set_pwm() {
+  [[ $1 =~ ^/sys/class/hwmon/hwmon[0-9]+/pwm[0-9]$ && -w $1 ]] || return 1
+  local pct=${2%.*} mode saved=$STATE/${1//\//-}
+  ((pct < MIN)) && pct=$MIN
+  ((pct > 100)) && pct=100
+  local raw=$((pct * 255 / 100))
+  mode=$(<"$1_enable")
+  ((mode >= 2)) && [[ ! -f $saved ]] && mkdir -p "$STATE" && echo "$mode" >"$saved"
+  # Kraken : consigne avant le passage en manuel (il applique la consigne mémorisée ; 0 = 100 %, 2 = courbe).
+  # nct6775 : consigne après (en mode auto la puce écrase le registre). D'où les deux écritures.
+  echo $raw >"$1" 2>/dev/null # nct6775 en auto refuse (EBUSY), rattrapé juste après
+  ((mode == 1)) || { echo 1 >"$1_enable" && echo $raw >"$1"; }
+}
+
+case $1 in
+  set) set_pwm "$2" "$3" ;;
+  all) channels | while read -r _ p _; do set_pwm "$p" "$2"; done ;;
+  auto)
+    for s in "$STATE"/*; do
+      [[ -f $s ]] || continue
+      p=${s##*/} p=${p//-//}
+      cat "$s" >"${p}_enable" 2>/dev/null
+      rm "$s"
+    done
+    ;;
+  *)
+    channels | while read -r f p name; do
+      case $name in
+        x53 | z53 | kraken*) label="Pompe AIO" ;;
+        amdgpu) label="GPU" ;;
+        nzxtsmart2) label="NZXT ${p##*pwm}" ;;
+        *) label="Carte mère ${p##*pwm}" ;;
+      esac
+      # canauto : le canal a une courbe auto à retrouver (en auto, ou passé en manuel par set_pwm)
+      jq -nc --arg pwm "$p" --arg label "$label" --argjson rpm "$(<"$f")" --argjson raw "$(cat "$p" 2>/dev/null || echo 0)" \
+        --argjson ctl "$([[ -w $p ]] && echo true || echo false)" --argjson mode "$(cat "${p}_enable" 2>/dev/null || echo 0)" \
+        --argjson saved "$([[ -f $STATE/${p//\//-} ]] && echo true || echo false)" \
+        '{pwm: $pwm, label: $label, rpm: $rpm, pct: ($raw * 100 / 255 | round), ctl: $ctl, auto: ($mode >= 2), canauto: ($mode >= 2 or $saved)}'
+    done | jq -sc "sort_by(.label)" # hwmonN change au boot : ordre stable par nom
+    ;;
+esac

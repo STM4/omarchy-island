@@ -1,0 +1,45 @@
+#!/bin/bash
+# ilot save    : copie les fichiers de l'îlot depuis leurs emplacements réels vers ce dépôt, commit et push
+# ilot install : remet les fichiers du dépôt à leur place (puis `omarchy restart shell`)
+set -euo pipefail
+DIR=$(cd "$(dirname "$0")" && pwd)
+
+# Chemins relatifs à $HOME ; un dossier est copié en entier
+PATHS=(
+  .config/omarchy/bar/modules/cc-island.qml
+  .config/omarchy/bar/modules/IslandPanel.qml
+  .config/omarchy/bar/modules/IslandTheme.qml
+  .config/omarchy/bar/modules/Feed.qml
+  .config/omarchy/bar/modules/cc.js
+  .config/eww/bar/scripts
+  .config/omarchy/plugins/satoum.bar
+  .config/omarchy/plugins/satoum.notifications
+  .config/omarchy/island-apps.txt
+  .config/omarchy/shell.json
+  .config/hypr/eww.lua
+  .local/bin/desk-save
+  .local/bin/desk-restore
+  .local/bin/gamerun
+  .local/bin/hypr-minimize
+)
+EXCLUDES=(--exclude='*.bak*' --exclude='.git' --exclude='*.log')
+
+case ${1:-} in
+  save)
+    rm -rf "$DIR/home"
+    for p in "${PATHS[@]}"; do
+      [ -e "$HOME/$p" ] || { echo "absent : ~/$p" >&2; continue; }
+      mkdir -p "$DIR/home/$(dirname "$p")"
+      rsync -a "${EXCLUDES[@]}" "$HOME/$p" "$DIR/home/$(dirname "$p")/"
+    done
+    git -C "$DIR" add -A
+    git -C "$DIR" diff --cached --quiet && { echo "Rien de nouveau."; exit 0; }
+    git -C "$DIR" commit -qm "${2:-Sauvegarde de l’îlot $(date +%F)}"
+    git -C "$DIR" push -q && echo "Sauvegardé et poussé."
+    ;;
+  install)
+    rsync -a "$DIR/home/" "$HOME/"
+    echo "Installé. Lance : omarchy restart shell"
+    ;;
+  *) echo "Usage : ilot save [message] | ilot install" >&2; exit 1 ;;
+esac

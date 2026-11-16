@@ -1,0 +1,15 @@
+#!/bin/bash
+# Fond neo-matrix (bouton cc-matrix de la barre) : bascule entre un fond X.jpg et sa variante X-matrix.jpg.
+# video-bg joue ensuite la vidéo assortie (X-matrix.mp4, générée par ~/Videos/wallpapers/moonlit-sea.py --matrix).
+# Usage : matrix (bascule) · matrix status (on/off, lu par la barre)
+bg=$(readlink ~/.local/state/omarchy/current/background)
+
+if [[ $1 == status ]]; then
+  [[ $bg == *-matrix.jpg ]] && echo on || echo off
+elif [[ $bg == *-matrix.jpg ]]; then
+  omarchy theme bg set "${bg%-matrix.jpg}.jpg"
+elif [[ -f ${bg%.*}-matrix.jpg ]]; then
+  omarchy theme bg set "${bg%.*}-matrix.jpg"
+else
+  notify-send "Fond matrix" "Pas de variante matrix pour $(basename "$bg")"
+fi

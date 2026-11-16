@@ -1,0 +1,42 @@
+#!/bin/bash
+# Usage: desk-restore [N|all] — relance les fenêtres du bureau N (défaut : bureau courant ; all : tous, au démarrage)
+# sauvegardées par desk-save (celles déjà ouvertes sur ce bureau sont sautées).
+# Leur position est appliquée par les règles de ~/.config/hypr/desks.lua.
+if [ "$1" = all ]; then
+  for f in ~/.config/hypr/desk*.layout; do
+    n=${f##*/desk}
+    [ -f "$f" ] && "$0" "${n%.layout}"
+  done
+  exit 0
+fi
+ws=${1:-$(hyprctl activeworkspace -j | jq .id)}
+layout=~/.config/hypr/desk$ws.layout
+if [ ! -f "$layout" ]; then
+  notify-send "Bureau $ws" "Aucune sauvegarde (desk-save $ws)"
+  exit 1
+fi
+rules() { hyprctl eval "for _, r in ipairs(DeskRules[$ws] or {}) do r:set_enabled($1) end" >/dev/null; }
+rules true
+trap 'rules false' EXIT
+open_here='[.[] | select(.workspace.id == $ws) | .initialTitle, "app:" + .initialClass]'
+while IFS=$'\t' read -r title x y w h cmd; do
+  hyprctl clients -j | jq -e --argjson ws "$ws" --arg t "$title" "$open_here | index(\$t)" >/dev/null && continue
+  case $title in
+    "Eww - "*) ~/.config/eww/"${title#Eww - }"/toggle ;;
+    app:*) setsid -f $cmd ;;
+    *) if [ -n "$cmd" ]; then
+         # « command » : la commande sauvegardée est déjà développée ; sans lui une fonction du bashrc
+         # (neo-matrix) rajoutait ses arguments à chaque restauration
+         setsid -f foot --title "$title" bash -ic "command $cmd; exec bash"
+       else
+         setsid -f foot --title "$title"
+       fi ;;
+  esac
+  sleep 0.3
+done < "$layout"
+# Garde les règles actives jusqu'à ce que toutes les fenêtres soient affichées (10 s max)
+for _ in {1..20}; do
+  hyprctl clients -j | jq -e --argjson ws "$ws" --rawfile l "$layout" \
+    "(\$l | split(\"\n\") | map(select(. != \"\") | split(\"\t\")[0])) - $open_here | length == 0" >/dev/null && break
+  sleep 0.5
+done

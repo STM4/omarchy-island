@@ -1,0 +1,20 @@
+#!/bin/bash
+# {"vol": 41, "muted": false, "mic": 52, "mic_muted": false} (sortie et micro par défaut), réémis à chaque changement
+# côté PipeWire au lieu d'un poll chaque seconde : la molette sur le module se voit tout de suite.
+emit() {
+  local out
+  out=$({ wpctl get-volume @DEFAULT_AUDIO_SINK@; echo; wpctl get-volume @DEFAULT_AUDIO_SOURCE@; } 2>/dev/null |
+    awk 'NR == 1 { v = $2; m = /MUTED/ } NR == 3 { mv = $2; mic = /MUTED/ }
+         END { printf "{\"vol\": %d, \"muted\": %s, \"mic\": %d, \"mic_muted\": %s}", v * 100 + 0.5, m ? "true" : "false", mv * 100 + 0.5, mic ? "true" : "false" }')
+  [[ $out != "$last" ]] && echo "$out"
+  last=$out
+}
+# Boucle : si PipeWire redémarre, pactl subscribe s'arrête et eww ne relance pas un deflisten terminé
+while :; do
+  emit
+  pactl subscribe 2>/dev/null | grep --line-buffered -E "on (sink|source|server) " | while read -r _; do
+    while read -r -t 0.05 _; do :; done # une rafale d'événements = une seule mise à jour
+    emit
+  done
+  sleep 1
+done

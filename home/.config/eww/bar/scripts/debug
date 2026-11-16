@@ -1,0 +1,339 @@
+#!/bin/bash
+# Usage: debug audio|discord|stream|spotify|players|wifi|bluetooth|portal|shell|hypr|kill — relance un composant et notifie le résultat.
+#        debug failed|crash|hyprerr|logs — affiche le détail dans un terminal flottant.
+#        debug report — copie un rapport de diagnostic dans le presse-papiers.
+#        debug status — diagnostic JSON pour l'onglet Outils de l'îlot (IslandPanel.qml) et l'alerte de sa pilule.
+#        debug crashes — plantages des 7 derniers jours en JSON (même onglet).
+#        debug crash [pid] — rapport complet d'un plantage dans un terminal ; debug crashcopy <pid> — le copie.
+# Date (µs) du plantage le plus récent déjà vu : « Voir » / « Copier » acquittent l'alerte jusqu'au prochain
+SEEN=${XDG_STATE_HOME:-$HOME/.local/state}/eww-debug-crash-seen
+seen() { cat "$SEEN" 2>/dev/null || echo 0; }
+
+# Spotify a-t-il encore une connexion au serveur audio ? (son moteur natif ne la rétablit jamais seul)
+spotify_connected() {
+  timeout 2 pactl -f json list clients 2>/dev/null |
+    jq -e 'any(.[]; (.properties["application.process.binary"] // "" | ascii_downcase) == "spotify")' >/dev/null
+}
+
+# Lecteurs MPRIS « Playing » sans flux audio à leur nom : après une relance de PipeWire, Firefox (entre autres)
+# continue la vidéo en silence tant que sa sortie audio n'est pas recréée
+silent_players() {
+  local inputs=$(timeout 2 pactl -f json list sink-inputs 2>/dev/null |
+    jq -r '.[].properties | (.["application.process.binary"] // .["application.name"] // "") | ascii_downcase')
+  local p
+  for p in $(playerctl -l 2>/dev/null); do
+    [[ $p == playerctld ]] && continue
+    [[ $(playerctl -p "$p" status 2>/dev/null) == Playing ]] || continue
+    grep -q "^${p%%.*}" <<<"$inputs" || echo "$p"
+  done
+}
+
+# Une ligne du diagnostic : icône, titre, détail, ok (true/false), action de correction ("" = aucune)
+check() { jq -nc --arg i "$1" --arg t "$2" --arg d "$3" --argjson ok "$4" --arg f "$5" '{icon:$i, title:$t, detail:$d, ok:$ok, fix:$f}'; }
+
+status() {
+  # Serveur audio + relances depuis le boot (les applis Electron n'y survivent pas)
+  local starts=$(journalctl --user -b -u pipewire -o cat 2>/dev/null | grep -c '^Started PipeWire Multimedia')
+  local restarts=$(( starts > 0 ? starts - 1 : 0 ))
+  if timeout 2 pactl info >/dev/null 2>&1; then
+    check "󰓃" "Serveur audio" "Actif · $restarts relance$( ((restarts > 1)) && echo s) depuis le boot" true ""
+  else
+    check "󰓃" "Serveur audio" "PipeWire ne répond pas" false audio
+  fi
+
+  # Sorties : la sortie factice auto_null = PipeWire ne voit aucune carte son
+  local def=$(timeout 2 pactl get-default-sink 2>/dev/null)
+  local n=$(timeout 2 pactl list short sinks 2>/dev/null | grep -vc auto_null)
+  local desc=$(timeout 2 pactl -f json list sinks 2>/dev/null | jq -r --arg d "$def" '.[] | select(.name == $d) | .description')
+  if [[ $n -gt 0 && $def != auto_null ]]; then
+    check "󰕾" "Sorties audio" "$n disponibles · ${desc:-$def}" true ""
+  else
+    check "󰕾" "Sorties audio" "Aucune carte son vue (sortie factice)" false audio
+  fi
+
+  # Déconnexions USB des cartes son depuis le boot (le Yeti qui décroche : erreurs -71 / -110)
+  local cards=$(for c in /sys/class/sound/card*/device; do cat "$(readlink -f "$c")/../product" 2>/dev/null; done)
+  local drops=$(journalctl -k -b --no-pager 2>/dev/null | awk '
+    / usb [0-9.-]+: / {
+      port = $0; sub(/.* usb /, "", port); sub(/:.*/, "", port)
+      if (/Product: /) { p = $0; sub(/.*Product: /, "", p); prod[port] = p }
+      else if (/USB disconnect/ && port in prod) { n[prod[port]]++; last[prod[port]] = substr($3, 1, 5) }
+    }
+    END { for (p in n) print n[p] "\t" last[p] "\t" p }' | grep -Ff <(printf '%s\n' "$cards") | sort -rn | head -1)
+  IFS=$'\t' read -r cnt at name <<<"$drops"
+  # ponytail: 1 déconnexion = sans doute débranché à la main ; à partir de 2 on soupçonne le câble/port
+  if [[ -n $cards && ${cnt:-0} -ge 2 ]]; then
+    check "󰗮" "USB audio" "$name : $cnt déconnexions (dernière $at), câble/port ?" false ""
+  elif [[ -n $cards && ${cnt:-0} -eq 1 ]]; then
+    check "󰗮" "USB audio" "$name débranché 1× à $at" true ""
+  else
+    check "󰗮" "USB audio" "Aucune déconnexion depuis le démarrage" true ""
+  fi
+
+  # Discord : après une relance de PipeWire, son moteur vocal boucle sur « paOperation NULL » sans jamais se reconnecter.
+  # Après un décrochage du micro, il reste en appel sans plus rien capter : ses stats toutes les 10 s n'ont plus que
+  # [PLAY:] sans [REC :] (journal écrit < 30 s = appel en cours)
+  if pidof -q Discord; then  # pidof : ~2× moins cher que pgrep, sondé toutes les 3 s
+    local dlog=~/.config/discord/logs/discord-webrtc_0
+    local dstats=$(find "$dlog" -newermt '-30 seconds' 2>/dev/null | xargs -r tail -n 300 | grep -oE '\[(REC|PLAY)' | tail -n 2)
+    if tail -n 3 "$dlog" 2>/dev/null | grep -q "paOperation NULL"; then
+      check "󰙯" "Discord" "Déconnecté de l'audio" false discord
+    elif [[ $dstats == *PLAY* && $dstats != *REC* ]]; then
+      check "󰍭" "Discord" "Micro muet en appel : relance Discord puis rejoins" false discord
+    else
+      check "󰙯" "Discord" "Connecté à l'audio" true ""
+    fi
+  fi
+
+  # Spotify : son moteur natif ne se reconnecte jamais après une relance de PipeWire. Contrôlé même en pause :
+  # sans connexion il se met souvent en pause tout seul, et silent_players ne regarde que les lecteurs « Playing »
+  local spotify_off=
+  if pidof -q spotify; then
+    if spotify_connected; then
+      check "󰓇" "Spotify" "Connecté à l'audio" true ""
+    else
+      spotify_off=1
+      check "󰓇" "Spotify" "Déconnecté de l'audio, relance nécessaire" false spotify
+    fi
+  fi
+
+  # Lecture sans son (cf. silent_players) ; nom affiché sans le suffixe « .instance… » de Firefox.
+  # Spotify déconnecté est déjà signalé juste au-dessus.
+  local silent=$(silent_players | { if [[ $spotify_off ]]; then grep -v '^spotify'; else cat; fi; } |
+    sed 's/\..*//' | sort -u | paste -sd ' ')
+  local playing=$(playerctl -a status 2>/dev/null | grep -c Playing)
+  if [[ -n $silent ]]; then
+    check "󰝛" "Son des lecteurs" "$silent lit sans son (flux perdu)" false players
+  elif (( playing > 0 )); then
+    check "󰝚" "Son des lecteurs" "$playing en lecture, son OK" true ""
+  else
+    check "󰝚" "Son des lecteurs" "Aucune lecture en cours" true ""
+  fi
+
+  # Temps réel : les clients PipeWire demandent leur limite RLIMIT_RTTIME au portail xdg-desktop-portal. Lancé avant
+  # l'installation de RTKit, il répond 0 µs et le noyau tue leur thread audio (cava « Killed ») : il faut le relancer.
+  local rq=(get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.Realtime RTTimeUSecMax)
+  local portal=$(timeout 2 busctl --user "${rq[@]}" 2>/dev/null | awk '{print $2}')
+  local rtkit=$(timeout 2 busctl --system get-property org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 \
+    org.freedesktop.RealtimeKit1 RTTimeUSecMax 2>/dev/null | awk '{print $2}')
+  # Processus déjà passés en temps réel avec cette limite à 0 (à relancer une fois le portail réparé)
+  # Filtre d'abord sur la limite (presque toujours aucun) : évite de lister tous les threads avec ps -L
+  local doomed=$(grep -lE '^Max realtime timeout +0 ' /proc/[0-9]*/limits 2>/dev/null | cut -d/ -f3 | while read -r p; do
+    [[ -O /proc/$p ]] && ps -Lo cls= -p "$p" 2>/dev/null | grep -qE 'RR|FF' && cat "/proc/$p/comm"; done | sort -u | paste -sd ' ')
+  if [[ $portal == 0 && ${rtkit:-0} -gt 0 ]]; then
+    check "󱑂" "Temps réel" "Portail périmé (limite 0) : les clients audio seront tués" false portal
+  elif [[ -n $doomed ]]; then
+    check "󱑂" "Temps réel" "$doomed : limite RT à 0, à relancer" false ""
+  else
+    check "󱑂" "Temps réel" "Aucun processus menacé" true ""
+  fi
+
+  # Internet : état mis en cache par NetworkManager (aucune requête réseau)
+  local net=$(nmcli -t networking connectivity 2>/dev/null)
+  case $net in
+    full)   check "󰖩" "Internet" "Connecté" true "" ;;
+    portal) check "󰖩" "Internet" "Portail captif : connecte-toi dans le navigateur" false "" ;;
+    *)      check "󰖩" "Internet" "Connectivité : ${net:-inconnue}" false wifi ;;
+  esac
+
+  # Disque : alerte à 90 %
+  local pct avail
+  read -r pct avail < <(df -h --output=pcent,avail / | tail -1 | tr -d '%')
+  if (( pct < 90 )); then
+    check "󰋊" "Disque" "$pct % utilisé · ${avail}o libres" true ""
+  else
+    check "󰋊" "Disque" "Presque plein : $pct % · ${avail}o libres" false ""
+  fi
+
+  # Services systemd (système + session) en échec
+  local failed=$( { systemctl --failed --no-legend --plain; systemctl --user --failed --no-legend --plain; } 2>/dev/null | awk '{print $1}')
+  if [[ -z $failed ]]; then
+    check "󰒓" "Services" "Aucun en échec" true ""
+  else
+    check "󰒓" "Services" "En échec : $(head -2 <<<"$failed" | paste -sd ' ')$( (( $(wc -l <<<"$failed") > 2 )) && echo ' …')" false failed
+  fi
+
+  # Plantages : alerte pendant 1 h après un core dump, sauf s'il a déjà été vu
+  local crash=$(coredumpctl list --json=short -r -n 1 --since -1h --no-pager 2>/dev/null | jq -r --argjson seen "$(seen)" '
+    .[0] | select(.time > $seen) | "\(.exe | split("/") | last) a planté à \(.time / 1e6 | strflocaltime("%H:%M"))"')
+  local boot_crashes=$(coredumpctl list -q --no-legend --since "$(uptime -s)" 2>/dev/null | wc -l)
+  if [[ -n $crash ]]; then
+    check "󰚌" "Plantages" "$crash" false crash
+  else
+    check "󰚌" "Plantages" "Aucun nouveau · $boot_crashes depuis le boot" true ""
+  fi
+
+  # Config Hyprland : erreurs de syntaxe signalées par hyprctl
+  local herr=$(hyprctl configerrors 2>/dev/null | grep -v '^\s*$')
+  if [[ -z $herr ]]; then
+    check "󰖯" "Config Hyprland" "Aucune erreur" true ""
+  else
+    check "󰖯" "Config Hyprland" "$(wc -l <<<"$herr") erreur(s) : $(head -1 <<<"$herr")" false hyprerr
+  fi
+}
+
+# Rapport texte à coller dans une conversation (diagnostic + audio + services + erreurs du boot)
+report() {
+  echo "# Rapport debug $(hostname) — $(date '+%F %T')"
+  echo "Noyau $(uname -r) · uptime $(uptime -p)"
+  echo; echo "## Diagnostic"
+  status | jq -r '"\(if .ok then "OK " else "!! " end) \(.title) : \(.detail)"'
+  echo; echo "## Audio"; pactl info 2>&1 | grep -E 'Server Name|Default S'; wpctl status 2>&1 | sed -n '/^Audio/,/Streams:/p'
+  echo; echo "## Services en échec"; systemctl --failed --no-legend --plain; systemctl --user --failed --no-legend --plain
+  echo; echo "## Erreurs du boot (50 dernières)"; journalctl -b -p err -n 50 --no-pager -o short 2>&1
+}
+
+# Plantages des 7 derniers jours, rafales du même programme (< 10 min d'écart) regroupées en une ligne « ×N »
+crashes() {
+  coredumpctl list --json=short -r --since -7d --no-pager 2>/dev/null | jq -c --argjson seen "$(seen)" '
+    {"3": "SIGQUIT", "4": "SIGILL", "5": "SIGTRAP", "6": "SIGABRT", "7": "SIGBUS", "8": "SIGFPE", "11": "SIGSEGV"} as $sig
+    | (. // []) as $all
+    | {count: ($all | length), items: ($all
+        | reduce .[] as $c ([];
+            if length > 0 and .[-1].exe == $c.exe and (.[-1].first - $c.time) < 600e6
+            then .[-1].n += 1 | .[-1].first = $c.time
+            else . + [$c + {n: 1, first: $c.time}] end)
+        | .[:8]
+        | map({pid, n,
+            name: (.exe | split("/") | last),
+            sub: ([($sig[.sig | tostring] // "signal \(.sig)"), (.time / 1e6 | strflocaltime("%d/%m %H:%M"))]
+                  + (if .corefile == "present" then [] else ["core \(.corefile)"] end) | join(" · ")),
+            recent: ((now - .time / 1e6) < 3600 and .time > $seen)}))}
+    | .recent = ([.items[] | select(.recent)] | length)'
+}
+if [[ $1 == crashes ]]; then crashes; exit; fi
+
+# bad = contrôles en échec, good_rows = contrôles OK par paires (l'îlot les remet à plat).
+status_json() {
+  status | jq -sc '{at: (now | strflocaltime("%H:%M:%S")), total: length,
+    warn: map(select(.ok | not)) | length, bad: map(select(.ok | not)),
+    good_rows: (map(select(.ok)) | [range(0; length; 2) as $i | .[$i:$i + 2]
+      | if length == 1 then . + [{icon: "", title: "", detail: "", ok: true, fix: ""}] else . end])}'
+}
+if [[ $1 == status ]]; then status_json; exit; fi
+
+# Détaché du shell Omarchy, qui nous lance : « shell » le redémarre.
+[[ $DEBUG_DETACHED ]] || DEBUG_DETACHED=1 exec setsid -f "$0" "$@"
+
+restart_discord() { pkill -x Discord && { sleep 2; setsid -f uwsm-app -- discord >/dev/null 2>&1; }; }
+view() { exec omarchy-launch-floating-terminal-with-presentation "$1"; }
+
+# Spotify perd sa connexion à PipeWire à chaque relance et ne la rétablit jamais (ni seek, ni pause, ni changement
+# de piste) : on le quitte, le relance, remet sa fenêtre où elle était (souvent special:minimized) et reprend la lecture.
+restart_spotify() {
+  pgrep -x spotify >/dev/null || return 1
+  local pos=$(playerctl -p spotify position 2>/dev/null | cut -d. -f1) was=$(playerctl -p spotify status 2>/dev/null)
+  local win='[.[] | select(.class | test("(?i)spotify"))][0]'
+  local ws=$(hyprctl clients -j | jq -r "$win.workspace.name // empty") addr
+  pkill -x spotify
+  for _ in {1..20}; do pgrep -x spotify >/dev/null || break; sleep 0.25; done
+  setsid -f uwsm-app -- /usr/bin/spotify >/dev/null 2>&1
+  for _ in {1..40}; do  # fenêtre + lecteur MPRIS prêts (20 s max)
+    addr=$(hyprctl clients -j | jq -r "$win.address // empty")
+    [[ -n $addr ]] && playerctl -p spotify status >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+  [[ $ws == special:* && -n $addr ]] &&
+    hyprctl dispatch "hl.dsp.window.move({ workspace = \"$ws\", follow = false, window = \"address:$addr\" })" >/dev/null
+  if [[ $was == Playing ]]; then
+    playerctl -p spotify play; sleep 1
+    [[ -n $pos ]] && playerctl -p spotify position "$pos"
+  fi
+}
+
+# Lecteurs muets : Spotify déconnecté → relance ; les autres (Firefox) → recul d'1 s, qui les oblige à recréer
+# leur sortie audio (pause/lecture ne suffit pas)
+fix_players() {
+  local p silent=$(silent_players)
+  [[ -z $silent ]] && return 0
+  for p in $silent; do
+    if [[ $p == spotify ]] && ! spotify_connected; then restart_spotify; else playerctl -p "$p" position 1-; fi
+  done
+  sleep 1.5
+  [[ -z $(silent_players) ]] || { echo "Toujours sans son : recharge l'onglet (F5)"; return 1; }
+}
+
+# Marque comme vu le plantage <pid> (sans pid : le plus récent)
+ack() {
+  local t=$(coredumpctl list --json=short -r -n 1 --no-pager ${1:+"$1"} 2>/dev/null | jq '.[0].time // 0')
+  (( t > $(seen) )) && { mkdir -p "${SEEN%/*}"; echo "$t" >"$SEEN"; }
+}
+
+# Diag par l'agent Claude « ace » (lecture seule), puis correction par « small-help » limitée aux relances
+# ci-dessous : en arrière-plan personne ne peut approuver une action destructrice, elle reste dans le rapport.
+ACE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/ace-debug
+command -v claude >/dev/null || PATH=$HOME/.local/share/mise/installs/claude/latest:$PATH  # PATH du shell sans mise
+FIXES="audio discord stream spotify players wifi bluetooth portal shell hypr"
+ace_diag() {
+  exec 9>"$XDG_RUNTIME_DIR/ace-debug.lock"
+  flock -n 9 || { notify-send -a debug "󰧑 Diag ace déjà en cours"; return 0; }
+  mkdir -p "$ACE_DIR"; local r="$ACE_DIR/$(date +%F_%H%M%S).md" a fixes
+  notify-send -a debug "󰧑 Diag ace lancé" "Analyse en arrière-plan, quelques minutes"
+  local ro=(Read Grep Glob Skill "Bash(journalctl *)" "Bash(coredumpctl *)" "Bash(systemctl status *)"
+    "Bash(systemctl --user status *)" "Bash(systemctl --failed *)" "Bash(systemctl --user --failed *)"
+    "Bash(hyprctl configerrors)" "Bash(hyprctl clients *)" "Bash(hyprctl monitors *)" "Bash(hyprctl version)"
+    "Bash(pactl list *)" "Bash(pactl info)" "Bash(wpctl status)" "Bash(pacman -Q *)" "Bash(pgrep *)" "Bash(ps *)"
+    "Bash(ip *)" "Bash(nmcli *)" "Bash(rfkill list)" "Bash(bluetoothctl show)" "Bash(ls *)" "Bash(uname *)")
+  claude -p --agent ace --permission-mode dontAsk --permission-prompts none --no-session-persistence \
+    --max-budget-usd 1 --allowedTools "${ro[@]}" >"$r" 2>&1 <<EOF || { notify-send -a debug -u critical "󰅙 Diag ace : échec" "$(tail -n 3 "$r")"; return 1; }
+Diagnostique les problèmes visibles dans ce rapport du widget debug (commandes refusées = note-les dans Non vérifié).
+Termine par une section exacte « ## Correctif sûr » : une ligne par relance utile, choisie uniquement parmi : $FIXES.
+Mets « aucun » si aucune relance ne corrige la cause. Tout autre correctif va dans « Correctif proposé ».
+
+$(report)
+EOF
+  fixes=$(sed -n '/^## Correctif sûr/,$p' "$r" | grep -owE "${FIXES// /|}" | sort -u | xargs)
+  if [[ -n $fixes ]]; then
+    notify-send -a debug "󰧑 Correction en cours" "Relance : $fixes (son/barre peuvent couper)"
+    local allow=(); for a in $fixes; do allow+=("Bash($0 $a)"); done
+    { echo; echo "## Résultat de la correction"
+      claude -p --agent small-help --permission-mode dontAsk --permission-prompts none --no-session-persistence \
+        --max-budget-usd 0.5 --allowedTools "${allow[@]}" \
+        "Lance une par une ces commandes déjà approuvées : $(for a in $fixes; do printf '%s %s ; ' "$0" "$a"; done)puis résume en français, en 3 lignes max, ce qui a marché ou échoué." 2>&1
+    } >>"$r"
+  fi
+  notify-send -a debug "󰄬 Diag ace terminé" "$(awk '/[Cc]ause/{f=1} f{gsub(/[*#`]|^ *- */,""); sub(/^ *[Cc]ause *:? */,""); if($0~/[^ ]/){print; exit}}' "$r" | cut -c1-150)"$'\n'"Rapport : tuile « Dernier diag »"
+}
+
+case $1 in
+  ace)       ace_diag; exit ;;
+  acelast)   r=$(ls -t "$ACE_DIR"/*.md 2>/dev/null | head -1); [[ $r ]] || exit 1; view "less '$r'" ;;
+  audio)    name="Audio";            cmd=(omarchy restart audio) ;;
+  discord)   name="Discord";          cmd=(restart_discord) ;;
+  spotify)   name="Spotify";          cmd=(restart_spotify) ;;
+  players)   name="Son des lecteurs"; cmd=(fix_players) ;;
+  wifi)      name="Wi-Fi";            cmd=(omarchy restart wifi) ;;
+  bluetooth) name="Bluetooth";        cmd=(omarchy restart bluetooth) ;;
+  # Partage d'écran entier bloqué sur « Paused » (0 frame) : sessions de portail qui fuient, seul Discord relancé débloque
+  stream)    name="Stream Discord";   cmd=(eval 'systemctl --user restart xdg-desktop-portal-hyprland xdg-desktop-portal && restart_discord') ;;
+  portal)    name="Partage d'écran";  cmd=(systemctl --user restart xdg-desktop-portal-hyprland xdg-desktop-portal) ;;
+  shell)     name="Shell Omarchy";    cmd=(omarchy restart shell) ;;
+  hypr)      name="Hyprland";         cmd=(hyprctl reload) ;;
+  failed)    view "systemctl --failed; systemctl --user --failed" ;;
+  crash)     [[ ${2:-} =~ ^[0-9]*$ ]] || exit 1
+             ack "$2"; view "coredumpctl info $2" ;;  # sans pid : le dernier plantage ; le pager permet de défiler
+  crashcopy) [[ $2 =~ ^[0-9]+$ ]] || exit 1
+             ack "$2"
+             coredumpctl info "$2" --no-pager 2>&1 | wl-copy && notify-send -a debug "󰆏 Rapport de plantage copié" "PID $2"
+             exit ;;
+  hyprerr)   view "hyprctl configerrors" ;;
+  logs)      view "journalctl -b -p warning -f" ;;
+  report)    report | wl-copy && notify-send -a debug "󰆏 Rapport copié" "Colle-le dans une conversation pour avoir de l'aide"
+             exit ;;
+  kill)      notify-send -a debug "󰆴 Clique sur la fenêtre à tuer" "Échap pour annuler"
+             exec hyprctl kill ;;
+  *)         echo "action inconnue : $1" >&2; exit 1 ;;
+esac
+
+if out=$("${cmd[@]}" 2>&1); then
+  [[ $1 == shell ]] && sleep 2  # le démon de notifications vient de redémarrer
+  # Discord (Electron) ne se reconnecte jamais à PipeWire après une relance : plus aucune sortie listée.
+  # Firefox & co. gardent leur connexion mais perdent leur flux : on le leur fait recréer une fois PipeWire revenu.
+  if [[ $1 == audio ]]; then
+    restart_discord && name="Audio + Discord"
+    sleep 2; fix_players >/dev/null
+  fi
+  notify-send -a debug "󰄬 $name relancé"
+else
+  notify-send -a debug -u critical "󰅙 $name : échec" "$(tail -n 3 <<<"$out")"
+fi

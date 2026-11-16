@@ -1,0 +1,91 @@
+#!/bin/bash
+# Réglages gaming (carte Frame gen de l'îlot, ~/.config/omarchy/bar/modules/IslandPanel.qml).
+#   gaming                          → {"profile": "normal", "hud": true, "fg": false, "fg_ready": true, "mult": 2, "flow": 1, "perf": false, "active": []}
+#   gaming profile silence|normal|turbo|auto → profil ventilos (via scripts/fans, plancher 20 % compris)
+#   gaming hud | gaming fg | gaming perf → bascule l'overlay MangoHud / la frame gen lsfg-vk / son mode performance
+#   (l'overlay MangoHud est toujours chargé par gamerun ; « gaming hud » le montre / le cache en direct via mangohud.conf)
+#   gaming mult 2|3|4 | gaming flow 25-100 → multiplicateur et flow scale en % de la frame gen
+#   gaming sync                     → réécrit le profil lsfg-vk « ilot » d'après les réglages (fait par gamerun)
+# Frame gen : chaque changement réécrit le profil « ilot » de ~/.config/lsfg-vk/conf.toml, que ~/.local/bin/gamerun
+# fait choisir au jeu (LSFGVK_PROFILE=ilot) ; lsfg-vk relit ce fichier à chaud, donc le réglage s'applique au jeu
+# en cours. Frame gen coupée = multiplicateur 1 (aucune image générée, lsfg-vk reste chargé).
+# shortcut: un jeu déjà lancé ne voit pas le changement de hud (MangoHud) ; profil ventilo perdu au reboot comme dans scripts/fans.
+DIR=${XDG_CONFIG_HOME:-$HOME/.config}/gaming   # flags hud/fg persistants
+PROFILE=${XDG_RUNTIME_DIR:-/tmp}/gaming-profile
+DLL="$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/lsfg-vk.dll"   # branche Steam bêta « lsfg-vk » (Lossless.dll de la branche publique incompatible)
+FANS=~/.config/eww/bar/scripts/fans
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/lsfg-vk/conf.toml
+HUDCONF=$DIR/mangohud.conf
+THEME=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/current/theme/colors.toml
+mkdir -p "$DIR"
+
+# Overlay MangoHud (fps + état de la frame gen) : réécrit sur place, MangoHud relit le fichier à chaud ;
+# hud coupé = « no_display ». MangoHud est devant lsfg-vk : il compte les images rendues, pas les images affichées,
+# d'où « affichées = rendues × N ».
+sync_hud() {
+  local txt acc mult=1 label
+  txt=$(sed -n 's/^foreground *= *"#\([0-9a-fA-F]\{6\}\)".*/\1/p' "$THEME" 2>/dev/null | head -1)
+  acc=$(sed -n 's/^accent *= *"#\([0-9a-fA-F]\{6\}\)".*/\1/p' "$THEME" 2>/dev/null | head -1)
+  [[ -f $DIR/fg ]] && mult=$(cat "$DIR/mult" 2>/dev/null || echo 2)
+  label="Frame gen OFF"; ((mult > 1)) && label="Frame gen x$mult (affichees = rendues x$mult)"
+  {
+    [[ -f $DIR/hud ]] || echo no_display
+    printf '%s\n' legacy_layout=0 position=top-left font_size=22 round_corners=10 background_alpha=0.35 \
+      "text_color=${txt:-ffffff}" "custom_text=$label" fps fps_color_change fps_value=30,60 fps_color=ff8fab,ffe3a3,a8f0d4 frametime=0
+  } >"$HUDCONF.tmp" && cat "$HUDCONF.tmp" >"$HUDCONF"
+  rm -f "$HUDCONF.tmp"
+}
+
+# Jeux dont le processus a la couche lsfg-vk chargée (preuve que la frame gen est branchée dans le jeu)
+fg_games() {
+  local m p
+  for m in $(grep -sl liblsfg-vk-layer /proc/[0-9]*/maps); do p=${m%/maps}; cat "${p}/comm" 2>/dev/null; done | sort -u | jq -R . | jq -sc .
+}
+
+# Remplace (ou ajoute à la fin) le bloc [[profile]] nommé « ilot » ; fichier validé par lsfg-vk-cli avant d'être
+# écrit, sur place (même inode : la surveillance de lsfg-vk voit le changement)
+sync_profile() {
+  sync_hud
+  [[ -f $CONF ]] || return 0
+  local m=1 flow perf=false others
+  [[ -f $DIR/fg ]] && m=$(cat "$DIR/mult" 2>/dev/null || echo 2)
+  flow=$(awk '{ printf "%.2f", $1 / 100 }' "$DIR/flow" 2>/dev/null); flow=${flow:-1.00}
+  [[ -f $DIR/perf ]] && perf=true
+  others=$(awk '
+    function flush() { if (inblock && !isilot) printf "%s", buf; buf = ""; inblock = 0 }
+    /^\[\[profile\]\]/ { flush(); inblock = 1; isilot = 0; buf = $0 "\n"; next }
+    /^\[/ { flush() }
+    inblock { buf = buf $0 "\n"; if ($0 ~ /^name *= *"ilot" *$/) isilot = 1; next }
+    { print }
+    END { flush() }' "$CONF")
+  printf '%s\n\n[[profile]]\nname = "ilot"\nactive_in = []\nmultiplier = %s\nflow_scale = %s\nperformance_mode = %s\npacing_mode = "vsync"\noverride_present_mode = true\npreserve_swapchain_image_count = false\n' \
+    "$others" "$m" "$flow" "$perf" >"$CONF.tmp"
+  lsfg-vk-cli validate -c "$CONF.tmp" >/dev/null 2>&1 && cat "$CONF.tmp" >"$CONF" || echo "profil lsfg-vk invalide, conf.toml inchangé" >&2
+  rm -f "$CONF.tmp"
+}
+
+case $1 in
+  profile)
+    case $2 in
+      silence) $FANS all 35 ;;
+      normal) $FANS all 55 ;;
+      turbo) $FANS all 100 ;;
+      auto) $FANS auto ;;
+      *) echo "profil inconnu : $2" >&2; exit 1 ;;
+    esac
+    echo "$2" >"$PROFILE"
+    ;;
+  mult) [[ $2 =~ ^[2-4]$ ]] && echo "$2" >"$DIR/mult"; sync_profile ;;
+  flow) p=${2%.*}; [[ $p =~ ^[0-9]+$ ]] && ((p >= 25 && p <= 100)) && echo "$p" >"$DIR/flow"; sync_profile ;;
+  hud | fg | perf) [[ -f $DIR/$1 ]] && rm "$DIR/$1" || touch "$DIR/$1"; sync_profile ;;
+  sync) sync_profile ;;
+  *)
+    jq -nc --arg p "$(cat "$PROFILE" 2>/dev/null || echo auto)" \
+      --argjson hud "$([[ -f $DIR/hud ]] && echo true || echo false)" \
+      --argjson fg "$([[ -f $DIR/fg ]] && echo true || echo false)" \
+      --argjson ready "$([[ -f $DLL ]] && echo true || echo false)" \
+      --argjson perf "$([[ -f $DIR/perf ]] && echo true || echo false)" --argjson active "$(fg_games)" \
+      --argjson mult "$(cat "$DIR/mult" 2>/dev/null || echo 2)" --argjson flow "$(cat "$DIR/flow" 2>/dev/null || echo 100)" \
+      '{profile: $p, hud: $hud, fg: $fg, fg_ready: $ready, mult: $mult, flow: $flow, perf: $perf, active: $active}'
+    ;;
+esac

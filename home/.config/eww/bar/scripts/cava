@@ -1,0 +1,112 @@
+#!/bin/bash
+# Usage: cava         -> une ligne de barres (▁▂▃▄▅▆▇█) par frame, pour la barre
+#        cava panel   -> visualiseur du panneau musique, JSON par frame : 6 lignes de barres (haut → bas)
+#                        puis 2 lignes de reflet (haut → bas) ;
+#                        quand il est désactivé, attend sans lancer cava
+#        cava toggle  -> active/désactive ce visualiseur (barre + fenêtre détachée), état dans ~/.cache/eww-music-cava
+#        cava mic     -> visualiseur du micro (carte Audio de l'îlot) avec la config du cava du terminal, JSON par frame :
+#                        3 lignes au-dessus du centre (haut → bas) puis 3 en dessous (centre → bas), ces dernières
+#                        inversées pour être affichées pivotées de 180° (blocs qui pendent, comme orientation = horizontal)
+# Source : cava_input (Spotify + Firefox), ou l'entrée par défaut pour mic.
+STATE=~/.cache/eww-music-cava
+enabled() { local v; read -r v 2>/dev/null <"$STATE"; [[ $v != false ]]; }
+# eww ne tue que ce script ($$), pas le reste du tube : cava muet (sleep_timer) n'écrit plus, ne reçoit
+# jamais SIGPIPE et restait orphelin à chaque reload. On le surveille et on renvoie 141 quand $$ est mort.
+run() {
+  cava -p "$1" & local pid=$!
+  while kill -0 $pid 2>/dev/null; do kill -0 $$ 2>/dev/null || { kill $pid; return 141; }; sleep 1; done
+  wait $pid
+}
+
+if [[ $1 == mic ]]; then
+  conf="${XDG_RUNTIME_DIR:-/tmp}/eww-cava-mic.conf"
+  # l'îlot (cc-island) ne le lance que pendant qu'il est ouvert : le micro n'est pas écouté le reste du temps.
+  while :; do
+    src=$(pactl get-default-source)
+    # Config du terminal (lissage, eq, coupures…) ; seuls l'entrée, la sortie, le framerate (120 → 60 pour eww)
+    # et la sensibilité changent : l'autosens gonflait la musique des enceintes captée par le micro (~−55 dBFS)
+    # jusqu'à remplir les barres. Fixe à 300 : ce fond reste à 0, une voix (~−25 dBFS) monte vers 15/24.
+    # Réglage : barres trop basses en parlant → augmenter ; musique visible → baisser (ou baisser le gain du micro).
+    { sed -E '/^\s*(method|source|framerate|orientation|autosens|sensitivity)\s*=/d' ~/.config/cava/config
+      printf '[general]\nframerate = 60\nbars = 62\nautosens = 0\nsensitivity = 300\n'
+      printf '[input]\nmethod = pipewire\nsource = %s\n' "$src"
+      printf '[output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 24\nbar_delimiter = 59\n'
+    } >"$conf"
+    cava -p "$conf" & pid=$!
+    # Entrée par défaut changée (clic dans le panneau) : on relance cava sur la nouvelle
+    while kill -0 $pid 2>/dev/null && kill -0 $$ 2>/dev/null && [[ $(pactl get-default-source) == "$src" ]]; do sleep 1; done
+    kill $pid 2>/dev/null; wait $pid; { [[ $? == 141 ]] || ! kill -0 $$ 2>/dev/null; } && break; sleep 0.5
+  done | awk -F';' '
+    BEGIN { split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", b, " ") }
+    # Ligne r (0 = contre le centre) : 8 niveaux par ligne ; rev = barres dans l ordre inverse (ligne pivotée ensuite)
+    function row(r, rev,   s, i, f) {
+      s = ""
+      for (i = 1; i <= n; i++) {
+        f = $(rev ? n + 1 - i : i) - 8 * r
+        s = s (f >= 8 ? b[8] : f > 0 ? b[f] : r == 0 ? b[1] : " ")
+      }
+      return "\"" s "\""
+    }
+    {
+      n = $NF == "" ? NF - 1 : NF
+      print "[" row(2, 0) "," row(1, 0) "," row(0, 0) "," row(0, 1) "," row(1, 1) "," row(2, 1) "]"; fflush()
+    }'
+  exit
+fi
+
+case $1 in
+  toggle)
+    enabled && v=false || v=true
+    echo $v >"$STATE"
+    for c in bar music; do eww -c ~/.config/eww/$c update music_cava=$v >/dev/null 2>&1; done
+    $v || pkill -f eww-cava-panel.conf
+    exit ;;
+  panel) name=eww-cava-panel bars=48 range=48 fps=20 ;;  # chaque frame relayoute 8 labels GTK : 30 fps ≈ 18 % CPU
+  *) name=eww-cava bars=10 range=7 fps=30 ;;
+esac
+
+conf="${XDG_RUNTIME_DIR:-/tmp}/$name.conf"
+cat >"$conf" <<CONF
+[general]
+bars = $bars
+framerate = $fps
+sleep_timer = 3
+[input]
+method = pipewire
+source = cava_input
+[output]
+method = raw
+channels = mono
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = $range
+bar_delimiter = 59
+CONF
+
+# Boucle : si PipeWire redémarre, cava s'arrête et eww ne relance pas un deflisten terminé.
+# 141 = SIGPIPE : plus personne ne lit (eww arrêté), on sort au lieu de relancer cava sans fin.
+if [[ $1 != panel ]]; then
+  while :; do run "$conf"; [[ $? == 141 ]] && break; sleep 2; done | sed -u 's/;//g; y/01234567/▁▂▃▄▅▆▇█/'
+  exit
+fi
+while :; do
+  if enabled; then run "$conf"; [[ $? == 141 ]] && break; else sleep 1; fi
+done | awk -F';' '
+  BEGIN { split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", b, " ") }
+  # Ligne r (0 = bas) : 8 niveaux par ligne ; en reflet, blocs du haut (▔ ▀ █) qui pendent sous la ligne de base
+  function row(r, mirror,   s, i, f) {
+    s = ""
+    for (i = 1; i <= n; i++) {
+      f = $i - 8 * r
+      if (mirror) c = f >= 8 ? "█" : f >= 4 ? "▀" : f >= 1 || r == 0 ? "▔" : " "
+      else c = f >= 8 ? b[8] : f > 0 ? b[f] : r == 0 ? b[1] : " "
+      s = s (i > 1 ? " " : "") c
+    }
+    return "\"" s "\""
+  }
+  {
+    n = $NF == "" ? NF - 1 : NF
+    out = "["
+    for (r = 5; r >= 0; r--) out = out row(r, 0) ","
+    print out row(0, 1) "," row(1, 1) "]"; fflush()
+  }'

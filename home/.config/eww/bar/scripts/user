@@ -1,0 +1,6 @@
+#!/bin/bash
+# JSON pour la carte utilisateur de l'îlot : nom de session, machine, durée depuis le démarrage,
+# start = début de la session graphique (lancement de Hyprland), en secondes epoch.
+up=$(awk '{ s = int($1); printf "%dh%02d", s / 3600, s % 3600 / 60 }' /proc/uptime)
+elapsed=$(ps -o etimes= -p "$(pgrep -xo Hyprland)" 2>/dev/null)
+printf '{"name":"%s","host":"%s","up":"%s","start":%d}\n' "$USER" "$(uname -n)" "$up" $(($(date +%s) - ${elapsed:-0}))

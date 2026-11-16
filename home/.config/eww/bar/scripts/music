@@ -1,0 +1,111 @@
+#!/bin/bash
+# Usage: music meta     -> one JSON line per track change {title, artist, album, cover}
+#        music progress -> {"pos": "1:23", "len": "3:45", "pct": 37, "vol": 39}
+#        music seek PCT    -> va à PCT % du morceau
+#        music lyrics      -> paroles synchronisées du morceau Spotify (LRCLIB : l'API Spotify ne les fournit pas),
+#                             une ligne JSON à chaque changement : {"state": "off|loading|none|ok", "lines": [avant, en cours, après]}
+#        music lyrics toggle -> active/désactive les paroles (barre + fenêtre détachée), état dans ~/.cache/eww-music-lyrics
+# Tout passe par playerctld (lecteur le plus récemment actif ; « playerctld shift » passe au suivant) :
+# sans -p, playerctl prend le premier lecteur de la liste, et les boutons pilotaient alors Firefox pendant que Spotify jouait.
+
+COVERS="$HOME/.cache/eww-covers"
+LYRICS="$HOME/.cache/eww-lyrics"
+LYRICS_ON="$HOME/.cache/eww-music-lyrics"
+LEAD_MS=300 # avance des paroles sur la position lue (sondée toutes les 0,4 s) : paroles en retard → augmenter
+pc() { playerctl -p playerctld "$@"; }
+
+# Lecteur actif (spotify, firefox…) : premier de la liste de playerctld, sans préfixe MPRIS ni « .instance… »
+active_player() {
+  busctl --user get-property org.mpris.MediaPlayer2.playerctld /org/mpris/MediaPlayer2 \
+    com.github.altdesktop.playerctld PlayerNames 2>/dev/null |
+    awk -F'"' '{ sub(/^org\.mpris\.MediaPlayer2\./, "", $2); sub(/\..*/, "", $2); print $2 }'
+}
+
+cover() {
+  local url=$1 file
+  case $url in
+    file://*) echo "${url#file://}" ;;
+    http*)
+      file="$COVERS/$(md5sum <<<"$url" | cut -c1-16)"
+      if [[ ! -f $file ]]; then
+        mkdir -p "$COVERS" && find "$COVERS" -type f -mmin +60 -delete
+        # .tmp puis mv : un téléchargement raté ne laisse pas de fichier vide en cache
+        curl -sfL "$url" -o "$file.tmp" && mv "$file.tmp" "$file" || { rm -f "$file.tmp"; return; }
+      fi
+      echo "$file" ;;
+  esac
+}
+
+# lrc TITRE ARTISTE ALBUM DURÉE_S -> « ms<TAB>ligne » par ligne synchronisée (rien si LRCLIB n'en a pas)
+lrc() {
+  [[ $1 ]] || return
+  local file="$LYRICS/$(md5sum <<<"$1|$2|$4" | cut -c1-16)" q r
+  if [[ ! -f $file ]]; then
+    mkdir -p "$LYRICS" && find "$LYRICS" -type f -mtime +30 -delete
+    q=(-sfG -m 10 -A eww-music --data-urlencode "track_name=$1" --data-urlencode "artist_name=$2")
+    # get : correspondance exacte (durée ±2 s) ; introuvable (22) → recherche, en ne gardant qu'une version de même
+    # durée (les autres sont des remix ou des lives, décalés). Erreur réseau : rien en cache, on réessaiera.
+    r=$(curl "${q[@]}" --data-urlencode "album_name=$3" --data-urlencode "duration=$4" https://lrclib.net/api/get)
+    case $? in
+      0) jq -r '.syncedLyrics // empty' <<<"$r" ;;
+      22) r=$(curl "${q[@]}" https://lrclib.net/api/search) &&
+            jq -r --argjson d "$4" 'map(select(.syncedLyrics and ((.duration // 0) - $d | fabs) <= 3)) | first.syncedLyrics // empty' <<<"$r" ;;
+      *) false ;;
+    esac >"$file.$$" && mv "$file.$$" "$file" || { rm -f "$file.$$"; return; }
+  fi
+  awk 'match($0, /^\[[0-9]+:[0-9.]+\]/) {
+    split(substr($0, 2, RLENGTH - 2), t, ":"); x = substr($0, RLENGTH + 1); sub(/^ +/, "", x)
+    printf "%d\t%s\n", (t[1] * 60 + t[2]) * 1000, x }' "$file"
+}
+
+case $1 in
+  meta)
+    # Séparateur \x1f et pas \t : read fusionne les tabulations consécutives, un artiste vide décalait album/cover
+    pc -F metadata --format $'{{title}}\x1f{{artist}}\x1f{{album}}\x1f{{mpris:artUrl}}' 2>/dev/null |
+      while IFS=$'\x1f' read -r title artist album url; do
+        jq -nc --arg title "$title" --arg artist "$artist" --arg album "$album" --arg cover "$(cover "$url")" \
+          --arg source "$(active_player)" '{$title, $artist, $album, $cover, $source}' || exit # lecteur parti (cf. hypr)
+      done ;;
+  progress)
+    pc metadata --format '{{position}} {{mpris:length}} {{volume}}' 2>/dev/null | awk '
+      function t(us) { s = int(us / 1000000); return sprintf("%d:%02d", s / 60, s % 60) }
+      { pct = $2 > 0 ? int($1 * 100 / $2) : 0; printf "{\"pos\": \"%s\", \"len\": \"%s\", \"pct\": %d, \"vol\": %d}\n", t($1), t($2), pct, $3 * 100 + 0.5; ok = 1 }
+      END { if (!ok) print "{\"pos\": \"0:00\", \"len\": \"0:00\", \"pct\": 0, \"vol\": 0}" }' ;;
+  seek)
+    # eww déclenche aussi onchange quand le poll met la barre à jour : on ignore les écarts < 2 % pour ne pas reculer en boucle
+    pc metadata --format '{{position}} {{mpris:length}}' 2>/dev/null |
+      awk -v p="$2" '$2 > 0 { d = p - $1 * 100 / $2; if (d >= 2 || d <= -2) printf "%.2f\n", p * $2 / 100000000 }' |
+      xargs -r playerctl -p playerctld position ;;
+  lyrics)
+    if [[ $2 == toggle ]]; then
+      on=; read -r on 2>/dev/null <"$LYRICS_ON"
+      [[ $on == true ]] && echo false >"$LYRICS_ON" || echo true >"$LYRICS_ON"
+      exit
+    fi
+    # Sortie seulement quand l'affichage change (jq lancé une fois par ligne de paroles, pas à chaque sondage)
+    emit() {
+      [[ $* == "$last" ]] && return; last=$*
+      jq -nc --arg s "$1" --arg a "$2" --arg b "$3" --arg c "$4" '{state: $s, lines: [$a, $b, $c]}' || exit # eww parti
+    }
+    key= last= times=() texts=()
+    while sleep 0.4; do
+      on=; read -r on 2>/dev/null <"$LYRICS_ON"
+      [[ $on == true ]] || { emit off; continue; }
+      IFS=$'\x1f' read -r id pos len title artist album < <(playerctl -p spotify metadata \
+        --format $'{{mpris:trackid}}\x1f{{position}}\x1f{{mpris:length}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}' 2>/dev/null)
+      if [[ $id != "$key" ]]; then
+        key=$id times=() texts=()
+        emit loading
+        while IFS=$'\t' read -r t x; do times+=("$t") texts+=("$x"); done < <(lrc "$title" "$artist" "$album" $(( (len + 500000) / 1000000 )))
+      fi
+      (( ${#times[@]} )) || { emit none; continue; }
+      # Ligne en cours : dernière commencée ; ♪ pour les silences (avant la 1re ligne, lignes vides du LRC)
+      now=$(( pos / 1000 + LEAD_MS )) i=-1
+      for k in "${!times[@]}"; do (( times[k] <= now )) || break; i=$k; done
+      p= c=♪ n=
+      (( i > 0 )) && p=${texts[i-1]:-♪}
+      (( i >= 0 )) && c=${texts[i]:-♪}
+      (( i + 1 < ${#times[@]} )) && n=${texts[i+1]:-♪}
+      emit ok "$p" "$c" "$n"
+    done ;;
+esac

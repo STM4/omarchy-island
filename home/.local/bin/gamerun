@@ -1,0 +1,17 @@
+#!/bin/bash
+# Lanceur Steam : options de lancement « gamerun %command% ». Applique les réglages gaming de l'îlot.
+# Frame gen : le jeu prend le profil « ilot » de ~/.config/lsfg-vk/conf.toml, que l'îlot réécrit à chaque réglage
+# (scripts/gaming) ; lsfg-vk relit ce fichier à chaud, donc activer / couper la frame gen marche en pleine partie
+# (coupée = multiplicateur 1, lsfg-vk reste chargé).
+# Overlay : MangoHud est toujours chargé, avec ~/.config/gaming/mangohud.conf (réécrit par scripts/gaming, relu à chaud) ;
+# l'îlot le montre / le cache en direct (« no_display »).
+DIR=${XDG_CONFIG_HOME:-$HOME/.config}/gaming
+DLL="$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/lsfg-vk.dll"
+~/.config/eww/bar/scripts/gaming sync
+if [[ -f $DLL ]]; then
+  export LSFGVK_DLL_PATH="$DLL" LSFGVK_PROFILE=ilot
+else
+  export DISABLE_LSFGVK=1
+fi
+export MANGOHUD_CONFIGFILE="$DIR/mangohud.conf"
+exec mangohud "$@"
