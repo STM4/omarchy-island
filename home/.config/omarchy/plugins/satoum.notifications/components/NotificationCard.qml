@@ -5,6 +5,7 @@
 import QtQuick
 import QtQuick.Effects
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import qs.Commons
 import qs.Ui
@@ -33,8 +34,16 @@ BorderSurface {
 
   readonly property bool hovered: hoverTracker.hovered
 
+  // Réponse directe (notifications qui la proposent) : champ de verre sous le texte. replyStarted() demande
+  // le clavier au conteneur, qui le rend à replySent / replyCancelled (Entrée / Échap).
+  property bool replyable: false
+  property string replyPlaceholder: ""
+
   signal closeRequested()
   signal cardClicked()
+  signal replyStarted()
+  signal replySent(string text)
+  signal replyCancelled()
   // Prefer per-notification media/avatar data, then fall back to the app icon.
   // The `check` flag avoids Qt's missing-texture placeholder for unknown names.
   readonly property string smallIconSource: image.length > 0 ? image : iconSource(appIcon)
@@ -56,12 +65,33 @@ BorderSurface {
   // Temps restant (1 → 0) fourni par le popup ; -1 = pas de barre.
   property real progress: -1
 
-  // Reflet spéculaire du bord : vif en haut à gauche et en bas à droite, presque éteint entre les deux
+  // Source de lumière du reflet (vecteur unitaire, centre → lumière) : en haut à gauche au repos, suit le
+  // curseur au survol et balaie la carte à son arrivée, comme le reflet de Liquid Glass quand on incline
+  // l'iPhone (liquidglassdesign.com). Animée en vecteur pour tourner par le chemin le plus court.
+  readonly property real restX: -Math.SQRT1_2
+  readonly property real restY: -Math.SQRT1_2
+  property real lightX: 0.9
+  property real lightY: 0.44
+  readonly property real targetX: hovered ? hoverTracker.point.position.x - width / 2 : restX
+  readonly property real targetY: hovered ? hoverTracker.point.position.y - height / 2 : restY
+  onTargetXChanged: aimLight()
+  onTargetYChanged: aimLight()
+  function aimLight() {
+    var n = Math.hypot(targetX, targetY)
+    if (n > 0.001) { lightX = targetX / n; lightY = targetY / n }
+  }
+  Behavior on lightX { NumberAnimation { duration: Style.duration(root.hovered ? 160 : 900); easing.type: Easing.OutCubic } }
+  Behavior on lightY { NumberAnimation { duration: Style.duration(root.hovered ? 160 : 900); easing.type: Easing.OutCubic } }
+  Component.onCompleted: aimLight()   // départ en bas à droite → glisse vers le repos : le reflet balaie la carte
+  // Angle du dégradé de bord : sa première couleur (la plus vive) se place côté lumière
+  readonly property real specAngle: Math.atan2(lightY, lightX) * 180 / Math.PI + 180
+
+  // Reflet spéculaire du bord : vif côté lumière et à l'opposé, presque éteint entre les deux
   readonly property var cardBorderSpec: ({
     color: "#40ffffff",
-    widths: { top: 1, right: 1, bottom: 1, left: 1 },
-    gradient: { angle: 45, enabled: true,
-                colors: critical ? ["#e6ff9db0", "#40ff5c7a", "#1aff5c7a", "#8cff9db0"] : ["#ccffffff", "#26ffffff", "#0dffffff", "#66ffffff"] }
+    widths: { top: 1.5, right: 1.5, bottom: 1.5, left: 1.5 },
+    gradient: { angle: specAngle, enabled: true,
+                colors: critical ? ["#e6ff9db0", "#40ff5c7a", "#1aff5c7a", "#8cff9db0"] : ["#ffffffff", "#40ffffff", "#0dffffff", "#80ffffff"] }
   })
 
   function sanitizeBody(s) {
@@ -112,6 +142,36 @@ BorderSurface {
       color: "transparent"
       border.width: 1
       border.color: Qt.rgba(1, 1, 1, modelData)
+    }
+  }
+
+  // Lustre : lumière prise dans l'épaisseur du verre, plus forte du côté de la source
+  Rectangle {
+    anchors.fill: parent
+    anchors.margins: 1
+    radius: Math.max(0, root.radius - 1)
+    gradient: Gradient {
+      GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.07 + 0.05 * Math.max(0, -root.lightY)) }
+      GradientStop { position: 0.38; color: "transparent" }
+      GradientStop { position: 1.0; color: Qt.rgba(1, 1, 1, 0.03 * Math.max(0, root.lightY)) }
+    }
+  }
+
+  // Tache de lumière douce côté source : sous le curseur au survol, sur le bord au repos
+  Shape {
+    anchors.fill: parent
+    preferredRendererType: Shape.CurveRenderer
+    ShapePath {
+      strokeWidth: 0
+      fillGradient: RadialGradient {
+        readonly property real spotX: root.hovered ? hoverTracker.point.position.x : root.width * 0.12
+        readonly property real spotY: root.hovered ? hoverTracker.point.position.y : 0
+        centerX: spotX; centerY: spotY; focalX: spotX; focalY: spotY
+        centerRadius: 170; focalRadius: 0
+        GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, root.hovered ? 0.16 : 0.08) }
+        GradientStop { position: 1.0; color: "transparent" }
+      }
+      PathRectangle { x: 0; y: 0; width: root.width; height: root.height; radius: root.radius }
     }
   }
 
@@ -268,6 +328,75 @@ BorderSurface {
           elide: Text.ElideRight
           maximumLineCount: 3
         }
+      }
+    }
+
+    Rectangle {
+      id: replyField
+      visible: root.replyable
+      Layout.fillWidth: true
+      Layout.leftMargin: Style.space(14)
+      Layout.rightMargin: Style.space(14)
+      Layout.bottomMargin: Style.space(12)
+      Layout.preferredHeight: Style.space(36)
+      radius: height / 2
+      color: replyInput.activeFocus ? "#2effffff" : "#1affffff"
+      border.width: 1
+      border.color: replyInput.activeFocus ? "#80ffffff" : "#33ffffff"
+
+      Behavior on color { ColorAnimation { duration: 150 } }
+      Behavior on border.color { ColorAnimation { duration: 150 } }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.IBeamCursor
+        onClicked: { root.replyStarted(); replyInput.forceActiveFocus() }
+      }
+
+      TextInput {
+        id: replyInput
+        x: Style.space(14)
+        width: parent.width - x - sendButton.width - Style.space(10)
+        anchors.verticalCenter: parent.verticalCenter
+        color: root.ink
+        selectionColor: "#59ffffff"
+        font.family: "Rubik"
+        font.pixelSize: Style.font.title
+        clip: true
+        onAccepted: if (text.trim() !== "") { root.replySent(text); text = "" }
+        Keys.onEscapePressed: { text = ""; focus = false; root.replyCancelled() }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          visible: replyInput.text === ""
+          text: root.replyPlaceholder || "Répondre…"
+          color: root.inkSecondary
+          font: replyInput.font
+          textFormat: Text.PlainText
+        }
+      }
+
+      // Envoyer : apparaît dès qu'il y a du texte
+      Rectangle {
+        id: sendButton
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(4)
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.height - Style.space(8)
+        height: width
+        radius: width / 2
+        color: "#e6ffffff"
+        scale: replyInput.text.trim() !== "" ? 1 : 0
+        Behavior on scale { NumberAnimation { duration: 200; easing.type: Easing.OutBack } }
+
+        Text {
+          anchors.centerIn: parent
+          text: "\u{F048A}"
+          color: "#202026"
+          font.family: "JetBrainsMono Nerd Font"
+          font.pixelSize: Style.font.title
+        }
+        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: replyInput.accepted() }
       }
     }
   }

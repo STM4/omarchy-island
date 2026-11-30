@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# Bibliothèque Steam pour l'onglet Apps de l'îlot, en JSON :
+#   {"source": "api"|"local", "error": "", "games": [{appid, name, state, last, minutes, cover, progress, phase}]}
+# progress : 0..1 pendant un téléchargement (-1 = inconnu) ; phase : "download" | "install" | "wait" | ""
+# state : "installed" | "busy" (téléchargement ou mise à jour en cours) | "none" (pas installé)
+# source api   : toute la bibliothèque via GetOwnedGames, si ~/.config/omarchy/steam-api-key existe
+#                (réponse gardée 6 h dans ~/.cache/omarchy/steam-owned.json ; « steam refresh » force).
+# source local : jeux installés + jeux déjà ouverts dans la bibliothèque du client (userdata/*/config/librarycache).
+# Noms et types locaux lus dans appcache/appinfo.vdf (cache ~/.cache/omarchy/steam-names.json, refait si le fichier change).
+# Tri : installés d'abord, puis du plus récemment joué, puis par nom.
+import json, os, struct, sys, time, glob, re, urllib.request
+
+STEAM = os.path.expanduser("~/.local/share/Steam")
+KEY_FILE = os.path.expanduser("~/.config/omarchy/steam-api-key")
+CACHE = os.path.expanduser("~/.cache/omarchy")
+OWNED = os.path.join(CACHE, "steam-owned.json")
+NAMES = os.path.join(CACHE, "steam-names.json")
+OWNED_TTL = 6 * 3600
+
+
+def read_vdf_text(path):
+    # Assez pour les .acf / libraryfolders.vdf : paires "clé" "valeur" à plat
+    try:
+        return dict(re.findall(r'^\s*"([^"]+)"\s+"([^"]*)"', open(path, encoding="utf8", errors="ignore").read(), re.M))
+    except OSError:
+        return {}
+
+
+def libraries():
+    txt = open(os.path.join(STEAM, "steamapps/libraryfolders.vdf"), encoding="utf8", errors="ignore").read() \
+        if os.path.exists(os.path.join(STEAM, "steamapps/libraryfolders.vdf")) else ""
+    paths = re.findall(r'^\s*"path"\s+"([^"]+)"', txt, re.M)
+    return paths or [STEAM]
+
+
+def manifests():
+    out = {}
+    for lib in libraries():
+        for m in glob.glob(os.path.join(lib, "steamapps/appmanifest_*.acf")):
+            kv = read_vdf_text(m)
+            if "appid" in kv:
+                out[int(kv["appid"])] = kv
+    return out
+
+
+# ---- appinfo.vdf (binaire, v27/v28/v29) -> {appid: [nom, type]}
+def parse_appinfo(path):
+    data = open(path, "rb").read()
+    magic, _ = struct.unpack_from("<II", data, 0)
+    version = magic & 0xFF
+    pos = 8
+    table = None
+    if version >= 0x29:
+        (toff,) = struct.unpack_from("<q", data, pos)
+        pos += 8
+        (count,) = struct.unpack_from("<I", data, toff)
+        table, p = [], toff + 4
+        for _ in range(count):
+            e = data.index(b"\0", p)
+            table.append(data[p:e].decode("utf8", "replace"))
+            p = e + 1
+    head = 4 + 4 + 4 + 8 + 20 + 4 + (20 if version >= 0x28 else 0)  # après appid+size
+
+    def cstr(p):
+        e = data.index(b"\0", p)
+        return data[p:e].decode("utf8", "replace"), e + 1
+
+    def key(p):
+        if table is not None:
+            (i,) = struct.unpack_from("<I", data, p)
+            return table[i], p + 4
+        return cstr(p)
+
+    def kv(p):
+        d = {}
+        while True:
+            t = data[p]
+            p += 1
+            if t == 0x08:
+                return d, p
+            k, p = key(p)
+            if t == 0x00:
+                d[k], p = kv(p)
+            elif t == 0x01:
+                d[k], p = cstr(p)
+            elif t in (0x02, 0x03, 0x04, 0x06):
+                p += 4
+            elif t in (0x07, 0x0A):
+                p += 8
+            else:
+                raise ValueError("type kv inconnu %d" % t)
+
+    out = {}
+    while pos + 8 <= len(data):
+        appid, size = struct.unpack_from("<II", data, pos)
+        if appid == 0:
+            break
+        nxt = pos + 8 + size
+        try:
+            d, _ = kv(pos + 4 + head)
+            c = d.get("appinfo", {}).get("common", {})
+            if c.get("name"):
+                out[str(appid)] = [c["name"], c.get("type", "").lower()]
+        except (ValueError, IndexError, struct.error):
+            pass
+        pos = nxt
+    return out
+
+
+def names():
+    path = os.path.join(STEAM, "appcache/appinfo.vdf")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return {}
+    try:
+        c = json.load(open(NAMES))
+        if c.get("mtime") == mtime:
+            return c["names"]
+    except (OSError, ValueError):
+        pass
+    n = parse_appinfo(path)
+    os.makedirs(CACHE, exist_ok=True)
+    json.dump({"mtime": mtime, "names": n}, open(NAMES + ".tmp", "w"))
+    os.replace(NAMES + ".tmp", NAMES)
+    return n
+
+
+def steamid64():
+    # Compte connecté = loginusers.vdf « MostRecent » ; sinon le dossier userdata le plus récent
+    txt = open(os.path.join(STEAM, "config/loginusers.vdf"), encoding="utf8", errors="ignore").read() \
+        if os.path.exists(os.path.join(STEAM, "config/loginusers.vdf")) else ""
+    users = re.findall(r'"(7656\d{13})"\s*\{([^}]*)\}', txt)
+    for sid, body in users:
+        if re.search(r'"MostRecent"\s+"1"', body):
+            return sid
+    if users:
+        return users[0][0]
+    dirs = sorted(glob.glob(os.path.join(STEAM, "userdata/[0-9]*")), key=os.path.getmtime)
+    return str(76561197960265728 + int(os.path.basename(dirs[-1]))) if dirs else ""
+
+
+def owned_api(force):
+    key = open(KEY_FILE).read().strip()
+    try:
+        c = json.load(open(OWNED))
+        if not force and time.time() - c["time"] < OWNED_TTL:
+            return c["games"]
+    except (OSError, ValueError, KeyError):
+        c = None
+    url = ("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?include_appinfo=1"
+           "&include_played_free_games=1&format=json&key=%s&steamid=%s" % (key, steamid64()))
+    try:
+        r = json.load(urllib.request.urlopen(url, timeout=10)).get("response", {})
+        games = [{"appid": g["appid"], "name": g.get("name", ""), "minutes": g.get("playtime_forever", 0),
+                  "last": g.get("rtime_last_played", 0)} for g in r.get("games", [])]
+        if not games and "games" not in r:
+            raise ValueError("profil privé ou clé refusée")
+    except Exception:
+        if c:  # réseau coupé : on garde l'ancienne liste
+            return c["games"]
+        raise
+    os.makedirs(CACHE, exist_ok=True)
+    json.dump({"time": time.time(), "games": games}, open(OWNED + ".tmp", "w"))
+    os.replace(OWNED + ".tmp", OWNED)
+    return games
+
+
+def owned_local(mans, n):
+    ids = set(mans)
+    for f in glob.glob(os.path.join(STEAM, "userdata/*/config/librarycache/*.json")):
+        b = os.path.basename(f)[:-5]
+        if b.isdigit():
+            ids.add(int(b))
+    games = []
+    for a in ids:
+        name, typ = n.get(str(a), [mans.get(a, {}).get("name", ""), ""])
+        if typ and typ not in ("game", "demo", "mod"):
+            continue  # outils, Proton, redistribuables…
+        if not name:
+            continue
+        games.append({"appid": a, "name": name, "minutes": 0, "last": 0})
+    return games
+
+
+def cover(appid):
+    for pat in ("library_600x900*.jpg", "library_capsule*.jpg"):
+        hit = glob.glob(os.path.join(STEAM, "appcache/librarycache", str(appid), "**", pat), recursive=True)
+        if hit:
+            return "file://" + hit[0]
+    return "https://steamcdn-a.akamaihd.net/steam/apps/%d/library_600x900.jpg" % appid
+
+
+# Progression d'un téléchargement : Steam réécrit BytesDownloaded/BytesStaged dans l'appmanifest pendant
+# la mise à jour. Téléchargement puis installation (staging) comptent chacun pour moitié s'il y a les deux.
+def _bytes(m, k):
+    try:
+        return int(m.get(k, 0) or 0)
+    except ValueError:
+        return 0
+
+
+def phase(m):
+    if _bytes(m, "BytesDownloaded") < _bytes(m, "BytesToDownload"):
+        return "download"
+    if _bytes(m, "BytesStaged") < _bytes(m, "BytesToStage"):
+        return "install"
+    return "wait"
+
+
+def progress(m):
+    dl, tdl = _bytes(m, "BytesDownloaded"), _bytes(m, "BytesToDownload")
+    st, tst = _bytes(m, "BytesStaged"), _bytes(m, "BytesToStage")
+    parts = [x / t for x, t in ((dl, tdl), (st, tst)) if t > 0]
+    if not parts:
+        return -1
+    return round(min(1.0, sum(parts) / len(parts)), 3)
+
+
+def main():
+    force = len(sys.argv) > 1 and sys.argv[1] == "refresh"
+    mans = manifests()
+    n = names()
+    source, error = "local", ""
+    if os.path.exists(KEY_FILE):
+        try:
+            games, source = owned_api(force), "api"
+        except Exception as e:
+            error = "API Steam : %s" % e.__class__.__name__ if not isinstance(e, ValueError) else str(e)
+            games = owned_local(mans, n)
+    else:
+        games = owned_local(mans, n)
+    out = []
+    for g in games:
+        m = mans.get(g["appid"])
+        # StateFlags : 4 = installé, 256/512/1024/2048 = mise à jour en cours/en pause/démarrée, désinstallation
+        f = int(m.get("StateFlags", 0) or 0) if m else 0
+        state = "none" if not m else "busy" if f & 3840 else "installed" if f & 4 else "busy"
+        last = max(g["last"], int(m.get("LastPlayed", 0) or 0) if m else 0)
+        out.append({"appid": g["appid"], "name": g["name"] or n.get(str(g["appid"]), ["?"])[0],
+                    "state": state, "last": last, "minutes": g["minutes"], "cover": cover(g["appid"]),
+                    "progress": progress(m) if state == "busy" else -1, "phase": phase(m) if state == "busy" else ""})
+    out.sort(key=lambda g: (g["state"] == "none", -g["last"], g["name"].lower()))
+    print(json.dumps({"source": source, "error": error, "games": out}, ensure_ascii=False, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

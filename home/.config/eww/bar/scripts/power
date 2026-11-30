@@ -1,0 +1,21 @@
+#!/bin/bash
+# Gestion de la puissance (onglet Performance de l'îlot)
+#   power                 -> {profile, profiles, cap, min, max, def} (watts)
+#   power profile <id>    -> powerprofilesctl set (performance | balanced | power-saver)
+#   power cap <W|default> -> limite du GPU dédié (root via la fenêtre askpass ; remise au défaut au reboot)
+gpu=$(for c in /sys/class/drm/card[0-9]/device; do echo "$(cat "$c/mem_info_vram_total" 2>/dev/null || echo 0) $c"; done | sort -n | tail -1 | cut -d' ' -f2)
+hw=$(echo "$gpu"/hwmon/hwmon*)
+w() { echo $(( $(cat "$hw/power1_$1" 2>/dev/null || echo 0) / 1000000 )); }
+
+case $1 in
+  profile) [[ $2 =~ ^(performance|balanced|power-saver)$ ]] && powerprofilesctl set "$2" ;;
+  cap)
+    v=$2; [[ $v == default ]] && v=$(w cap_default)
+    [[ $v =~ ^[0-9]+$ ]] && (( v >= $(w cap_min) && v <= $(w cap_max) )) || { echo "valeur hors bornes" >&2; exit 1; }
+    echo $(( v * 1000000 )) | SUDO_ASKPASS=~/.local/bin/sudo-askpass sudo -A tee "$hw/power1_cap" >/dev/null ;;
+  *)
+    jq -nc --arg p "$(powerprofilesctl get 2>/dev/null)" \
+      --argjson ps "$(powerprofilesctl list 2>/dev/null | sed -n 's/^[* ] *\([a-z-]*\):$/\1/p' | jq -R . | jq -sc .)" \
+      --argjson cap "$(w cap)" --argjson min "$(w cap_min)" --argjson max "$(w cap_max)" --argjson def "$(w cap_default)" \
+      '{profile: $p, profiles: $ps, cap: $cap, min: $min, max: $max, def: $def}' ;;
+esac

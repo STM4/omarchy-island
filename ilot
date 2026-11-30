@@ -1,28 +1,47 @@
 #!/bin/bash
-# ilot save    : copie les fichiers de l'îlot depuis leurs emplacements réels vers ce dépôt, commit et push
-# ilot install : remet les fichiers du dépôt à leur place (puis `omarchy restart shell`)
+# ilot save [msg] : copie les fichiers de l'îlot depuis leurs emplacements réels vers ce dépôt, commit et push
+# ilot deps       : installe les paquets dont l'îlot a besoin (pacman)
+# ilot install    : copie les fichiers (sauvegarde de ce qui est remplacé), puis `ilot on`
+# ilot on / off   : bascule entre l'îlot et la barre d'avant, sans toucher au reste de shell.json
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
+CONFIG="$HOME/.config/omarchy/shell.json"
+AVANT="$HOME/.config/omarchy/ilot-avant.json"   # bar + notifications d'avant `ilot on`
 
-# Chemins relatifs à $HOME ; un dossier est copié en entier
+# Chemins relatifs à $HOME ; un dossier est copié en entier. shell.json n'y est volontairement pas.
 PATHS=(
-  .config/omarchy/bar/modules/cc-island.qml
-  .config/omarchy/bar/modules/IslandPanel.qml
-  .config/omarchy/bar/modules/IslandTheme.qml
-  .config/omarchy/bar/modules/Feed.qml
-  .config/omarchy/bar/modules/cc.js
-  .config/eww/bar/scripts
+  .config/omarchy/bar/modules
+  .config/eww/bar
   .config/omarchy/plugins/satoum.bar
   .config/omarchy/plugins/satoum.notifications
   .config/omarchy/island-apps.txt
-  .config/omarchy/shell.json
   .config/hypr/eww.lua
   .local/bin/desk-save
   .local/bin/desk-restore
   .local/bin/gamerun
   .local/bin/hypr-minimize
+  .local/bin/sudo-askpass
 )
 EXCLUDES=(--exclude='*.bak*' --exclude='.git' --exclude='*.log')
+
+DEPS=(jq cava playerctl libpulse wireplumber networkmanager bluez-utils lm_sensors socat libnotify rsync zenity curl python grim)
+OPTDEPS="ollama (onglet Chat), docker (recherche SearXNG des agents), nvme-cli (températures SSD), lsfg-vk (Frame gen, AUR)"
+
+# Bloc `bar` de l'îlot : barre réduite à la pilule cc-island au centre
+ISLAND_BAR='{"id":"satoum.bar","position":"top","transparent":false,"centerAnchor":"cc-island",
+  "layout":{"left":[],"centerBegin":[],"center":[{"id":"cc-island","type":"qml"}],"centerEnd":[],"right":[]}}'
+
+need_omarchy() {
+  command -v omarchy-shell >/dev/null || { echo "Omarchy introuvable : l'îlot est un plugin du shell Omarchy." >&2; exit 1; }
+}
+
+# Écrit shell.json de façon atomique (comme omarchy-shell-config) puis recharge le shell
+write_config() {
+  local tmp; tmp=$(mktemp)
+  jq -S "$@" "$CONFIG" >"$tmp" || { rm -f "$tmp"; echo "shell.json non modifié (jq a échoué)" >&2; exit 1; }
+  mv "$tmp" "$CONFIG"
+  omarchy-shell shell reloadConfig >/dev/null 2>&1 || omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+}
 
 case ${1:-} in
   save)
@@ -37,9 +56,55 @@ case ${1:-} in
     git -C "$DIR" commit -qm "${2:-Sauvegarde de l’îlot $(date +%F)}"
     git -C "$DIR" push -q && echo "Sauvegardé et poussé."
     ;;
-  install)
-    rsync -a "$DIR/home/" "$HOME/"
-    echo "Installé. Lance : omarchy restart shell"
+
+  deps)
+    sudo pacman -S --needed "${DEPS[@]}"
+    echo "Optionnel : $OPTDEPS"
     ;;
-  *) echo "Usage : ilot save [message] | ilot install" >&2; exit 1 ;;
+
+  install)
+    need_omarchy
+    bak="$HOME/.local/share/ilot-backup/$(date +%F-%H%M%S)"
+    # Sauvegarde de tout ce que la copie va remplacer, shell.json compris
+    for p in "${PATHS[@]}" .config/omarchy/shell.json; do
+      [ -e "$HOME/$p" ] || continue
+      mkdir -p "$bak/$(dirname "$p")"
+      cp -a "$HOME/$p" "$bak/$(dirname "$p")/"
+    done
+    [ -d "$bak" ] && echo "Ancienne version sauvegardée dans $bak"
+    rsync -a --exclude=.config/omarchy/shell.json "$DIR/home/" "$HOME/"
+    for c in jq cava playerctl pactl nmcli bluetoothctl; do
+      command -v "$c" >/dev/null || echo "manque : $c (lance : ./ilot deps)" >&2
+    done
+    "$0" on
+    ;;
+
+  on)
+    need_omarchy
+    [ -s "$CONFIG" ] || cp "$OMARCHY_PATH/config/omarchy/shell.json" "$CONFIG"
+    # Mémorise la barre d'avant, une seule fois (un second `on` ne l'écrase pas avec l'îlot)
+    if [ ! -e "$AVANT" ] && [ "$(jq -r '.bar.id // ""' "$CONFIG")" != "satoum.bar" ]; then
+      jq '{bar: (.bar // {}), notifs: ((.plugins // []) | any(.id == "satoum.notifications")),
+           omarchyNotifsOff: ((.disabledPlugins // []) | index("omarchy.notifications") != null)}' "$CONFIG" >"$AVANT"
+    fi
+    write_config --argjson bar "$ISLAND_BAR" '
+      .bar = ((.bar // {}) + $bar)
+      | .plugins = ((.plugins // []) | map(select(.id != "satoum.notifications")) + [{id: "satoum.notifications"}])
+      | .disabledPlugins = (((.disabledPlugins // []) - ["omarchy.notifications"]) + ["omarchy.notifications"])'
+    echo "Îlot activé (retour à la barre d'avant : ./ilot off)"
+    ;;
+
+  off)
+    need_omarchy
+    [ -e "$AVANT" ] || { echo "Pas de barre d'avant mémorisée ; barre Omarchy d'origine : omarchy bar reset" >&2; exit 1; }
+    write_config --slurpfile a "$AVANT" '
+      .bar = $a[0].bar
+      | if $a[0].notifs then . else .plugins = ((.plugins // []) | map(select(.id != "satoum.notifications"))) end
+      | if $a[0].omarchyNotifsOff then . else .disabledPlugins = ((.disabledPlugins // []) - ["omarchy.notifications"]) end
+      | if .disabledPlugins == [] then del(.disabledPlugins) else . end'
+    rm -f "$AVANT"
+    echo "Barre d'avant remise (îlot : ./ilot on)"
+    ;;
+
+  *) echo "Usage : ilot save [message] | deps | install | on | off" >&2; exit 1 ;;
 esac

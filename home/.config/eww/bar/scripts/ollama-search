@@ -1,0 +1,38 @@
+#!/usr/bin/python3 -I
+"""Recherche dans la bibliothèque Ollama (pas d'API JSON : lit la page ollama.com/search).
+Usage : ollama-search [--cap tools,thinking,vision,embedding] [--where local|cloud] [--size Go|over64]
+                      [--sort popular|newest|name|context] [requête]   (vide = les plus populaires). Sort un JSON :
+[{name, desc, pulls, caps: [...], sizes: ["7b", ...]}] ou {"error": "..."}.
+shortcut: dépend du HTML de ollama.com, à revoir si le site change de balisage."""
+import argparse, html, json, re, sys, urllib.parse, urllib.request
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--cap", default="")
+ap.add_argument("--where", default="", choices=["", "local", "cloud"])
+ap.add_argument("--size", default="", choices=["", "8", "16", "32", "64", "over64"])
+ap.add_argument("--sort", default="popular", choices=["popular", "newest", "name", "context"])
+ap.add_argument("query", nargs="*")
+a = ap.parse_args()
+caps = [c for c in a.cap.split(",") if c in ("tools", "thinking", "vision", "embedding")]
+params = [("q", " ".join(a.query).strip())] + [("c", c) for c in caps + ([a.where] if a.where else [])]
+params += [("s", a.size)] if a.size else []
+params += [("o", a.sort)] if a.sort != "popular" else []
+try:
+    req = urllib.request.Request("https://ollama.com/search?" + urllib.parse.urlencode(params), headers={"User-Agent": "Mozilla/5.0"})
+    page = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", "replace")
+except Exception as e:
+    print(json.dumps({"error": "ollama.com injoignable (%s)" % getattr(e, "reason", e)}))
+    sys.exit(0)
+
+out = []
+for block in re.split(r'<li\s+class="border-t', page)[1:]:
+    m = re.search(r'href="/library/([^"]+)"', block)
+    if not m:
+        continue
+    block = re.sub(r"<svg.*?</svg>", "", block, flags=re.S)
+    d = re.search(r"<p class[^>]*>(.*?)</p>", block, re.S)
+    pulls = re.search(r'title="[\d,]+ downloads"[^>]*>\s*<span[^>]*>([^<]+)', block)
+    span = lambda color: [html.unescape(x).strip() for x in re.findall(r'bg-%s[^>]*>([^<]+)</span>' % color, block)]
+    out.append({"name": m.group(1), "desc": html.unescape(re.sub(r"<[^>]+>", "", d.group(1))).strip() if d else "",
+                "pulls": pulls.group(1).strip() if pulls else "", "caps": span(r"indigo-50"), "sizes": span(r"\[#ddf4ff\]")})
+print(json.dumps(out, ensure_ascii=False))

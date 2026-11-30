@@ -23,6 +23,26 @@ Item {
   // (the notifications received, the last-set DND preference), not
   // regeneratable cache that a `rm -rf ~/.cache` should wipe.
   readonly property string stateDir: home + "/.local/state/omarchy/"
+
+  // État de l'îlot (cc-island écrit island-open, IslandPanel island-tab) : îlot déplié = toasts sous le
+  // panneau (654 px × uiScale 1,12 de cc-island), onglet Accueil (0) = masqués, ils y sont déjà listés
+  property bool islandOpen: false
+  property int islandTab: -1
+  readonly property bool hideToasts: islandOpen && islandTab === 0
+  FileView {
+    path: service.stateDir + "island-open"
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: service.islandOpen = text().trim() === "1"
+  }
+  FileView {
+    path: service.stateDir + "island-tab"
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: service.islandTab = parseInt(text())
+  }
   readonly property string settingsPath: stateDir + "notifications.json"
   // One file per on-screen popup, so live toasts survive shell restarts.
   // A file exists exactly as long as its popup is showing: written when the
@@ -57,6 +77,8 @@ Item {
   // and the next read of that role segfaults in QQmlListModel::data. A JS
   // map only holds a wrapper, which degrades to a catchable error instead.
   property var liveRefs: ({})
+  // Toast dont on tape la réponse directe (originalId, -1 = aucun) : seule cette saisie prend le clavier
+  property int replyingId: -1
 
   // PersistentProperties handles in-process QML reloads. The on-disk
   // notifications.json file is the cross-restart backstop — its `dnd` key
@@ -99,15 +121,9 @@ Item {
   readonly property int normalPopupDuration: 8000
   readonly property int maxPopupDuration: 30000
 
+  // User choice: fixed lifetimes, sender-requested timeouts are ignored.
   function durationFor(urgency, expireTimeout) {
-    switch (urgency) {
-    case NotificationUrgency.Critical:
-      return 0
-    case NotificationUrgency.Low:
-      return Math.min(maxPopupDuration, Math.max(lowPopupDuration, requestedDuration(expireTimeout)))
-    default:
-      return Math.min(maxPopupDuration, Math.max(normalPopupDuration, requestedDuration(expireTimeout)))
-    }
+    return urgency === NotificationUrgency.Critical ? 10000 : 5000
   }
 
   function requestedDuration(expireTimeout) {
@@ -936,6 +952,7 @@ Item {
     bodyMarkupSupported: true
     bodyHyperlinksSupported: true
     persistenceSupported: true
+    inlineReplySupported: true
 
     onNotification: function(notification) {
       service.handleNotification(notification)
@@ -956,11 +973,11 @@ Item {
       id: popupWindow
       required property var modelData
       screen: modelData
-      visible: popupModel.count > 0
+      visible: popupModel.count > 0 && !service.hideToasts
 
       WlrLayershell.namespace: "omarchy-notifications"
       WlrLayershell.layer: WlrLayer.Overlay
-      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+      WlrLayershell.keyboardFocus: service.replyingId >= 0 ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Ignore
       color: "transparent"
 
@@ -982,7 +999,10 @@ Item {
         // Centrées sous l'îlot de la barre (cc-island), qui est au milieu de l'écran
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
-        anchors.topMargin: popupWindow.popupPlacement.margins.top + 10  // dégage l'îlot, qui descend jusqu'au bas de la barre
+        // dégage l'îlot : replié il descend jusqu'au bas de la barre, déplié jusqu'au bas du panneau
+        // shortcut: décalage appliqué sur tous les écrans, l'îlot n'est que sur un ; à affiner si un 2e écran gêne
+        anchors.topMargin: service.islandOpen ? 654 * 1.12 + 12 : popupWindow.popupPlacement.margins.top + 10
+        Behavior on anchors.topMargin { NumberAnimation { duration: 350; easing.type: Easing.OutCubic } }
         spacing: Style.space(8)
 
         Repeater {
@@ -1003,6 +1023,11 @@ Item {
             required property int urgency
             required property double expireTimeout
             required property double timestamp
+            required property int originalId
+            // Notification vivante (pas une ligne restaurée) : sert à la réponse directe
+            property var ref: null
+            Component.onCompleted: ref = service.liveRefs[originalId] || null
+            Component.onDestruction: if (service.replyingId === originalId) service.replyingId = -1
 
             // Each card sizes itself based on mode (text vs media); the slot
             // tracks the card so the column auto-fits to whichever is widest.
@@ -1012,7 +1037,7 @@ Item {
 
             readonly property real lifetime: service.durationFor(cardSlot.urgency, cardSlot.expireTimeout)
             property real remainingLifetime: 1.0
-            readonly property bool ticking: cardSlot.lifetime > 0 && !card.hovered
+            readonly property bool ticking: cardSlot.lifetime > 0 && !card.hovered && service.replyingId !== cardSlot.originalId
 
             // A client updating this notification in place rewrites the row
             // under the card (see refreshPopup). New text deserves a full look,
@@ -1029,11 +1054,11 @@ Item {
               repeat: true
               running: cardSlot.ticking
               onTriggered: {
-                if (cardSlot.lifetime <= 0) return
+                if (cardSlot.lifetime <= 0 || exitAnim.running) return
                 cardSlot.remainingLifetime -= 50.0 / cardSlot.lifetime
                 if (cardSlot.remainingLifetime <= 0) {
                   cardSlot.remainingLifetime = 0
-                  service.expirePopup(cardSlot.index)
+                  exitAnim.start()
                 }
               }
             }
@@ -1061,6 +1086,22 @@ Item {
                 id: enterAnim
                 NumberAnimation { target: card; property: "opacity"; to: 1; duration: 220; easing.type: Easing.OutCubic }
                 NumberAnimation { target: slideIn; property: "x"; to: 0; duration: 320; easing.type: Easing.OutBack }
+              }
+              // Sortie à expiration : fondu de 1 s, puis retrait de la liste
+              NumberAnimation {
+                id: exitAnim
+                target: card; property: "opacity"; to: 0; duration: 1000; easing.type: Easing.InOutQuad
+                onFinished: service.expirePopup(cardSlot.index)
+              }
+
+              replyable: !!(cardSlot.ref && cardSlot.ref.hasInlineReply)
+              replyPlaceholder: cardSlot.ref ? cardSlot.ref.inlineReplyPlaceholder : ""
+              onReplyStarted: service.replyingId = cardSlot.originalId
+              onReplyCancelled: service.replyingId = -1
+              onReplySent: function(text) {
+                service.replyingId = -1
+                if (cardSlot.ref) cardSlot.ref.sendInlineReply(text)
+                service.dismissPopup(cardSlot.index)
               }
 
               onCloseRequested: service.dismissPopup(cardSlot.index)

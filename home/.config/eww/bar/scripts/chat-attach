@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+"""Lit un fichier à joindre au chat de l'îlot. Sort un JSON :
+{name, kind: "image", b64} | {name, kind: "text", text, truncated} | {error}.
+Images en base64 (Ollama, modèles à vision), texte et PDF (pdftotext) en texte brut pour tous les modèles."""
+import base64, json, os, subprocess, sys
+
+MAX_IMAGE = 10 * 1024 * 1024   # octets
+MAX_TEXT = 100_000             # caractères gardés ; au-delà : tronqué (le contexte du modèle est limité)
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+path = sys.argv[1] if len(sys.argv) > 1 else ""
+name = os.path.basename(path)
+def out(**kw):
+    print(json.dumps({"name": name, **kw}, ensure_ascii=False))
+    sys.exit(0)
+
+if not os.path.isfile(path):
+    out(error="fichier introuvable")
+ext = os.path.splitext(name)[1].lower()
+try:
+    if ext in IMAGES:
+        if os.path.getsize(path) > MAX_IMAGE:
+            out(error="image trop lourde (10 Mo max)")
+        out(kind="image", b64=base64.b64encode(open(path, "rb").read()).decode())
+    if ext == ".pdf":
+        r = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            out(error="PDF illisible (pdftotext)")
+        raw = r.stdout
+    else:
+        raw = open(path, "rb").read(MAX_TEXT * 4 + 1)
+        if b"\0" in raw[:8192]:
+            out(error="format non pris en charge (ni image, ni texte, ni PDF)")
+    text = raw.decode("utf-8", "replace")
+    out(kind="text", text=text[:MAX_TEXT], truncated=len(text) > MAX_TEXT)
+except Exception as e:
+    out(error="lecture impossible (%s)" % e)

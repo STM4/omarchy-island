@@ -1,0 +1,3 @@
+# Laisse le groupe wheel régler les ventilateurs (NZXT USB et carte mère) depuis le panneau perf d'eww (~/.config/eww/bar/scripts/fans).
+# Installer : sudo modprobe nct6775 && echo nct6775 | sudo tee /etc/modules-load.d/nct6775.conf && sudo cp ~/.config/eww/bar/99-fans.rules /etc/udev/rules.d/ && sudo udevadm trigger --action=add --subsystem-match=hwmon
+ACTION=="add", SUBSYSTEM=="hwmon", ATTR{name}=="nzxtsmart2|x53|nct*", RUN+="/bin/sh -c 'chgrp wheel /sys%p/pwm[0-9] /sys%p/pwm[0-9]_enable; chmod g+w /sys%p/pwm[0-9] /sys%p/pwm[0-9]_enable'"

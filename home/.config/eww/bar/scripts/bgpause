@@ -1,0 +1,13 @@
+#!/bin/bash
+# Pause / reprise du fond d'écran animé (mpvpaper, socket IPC mpv). Usage : bgpause status|toggle
+# Sort {"state": "playing" | "paused" | "none"} ("none" = pas de fond animé, mpvpaper absent).
+# shortcut: l'état est celui de mpv ; un changement de fond relance mpvpaper, qui repart en lecture.
+sock="${XDG_RUNTIME_DIR:-/run/user/$UID}/mpvpaper.sock"
+mpv() { echo "$1" | socat -T1 - "$sock" 2>/dev/null; }
+[[ $1 == toggle ]] && mpv '{"command":["cycle","pause"]}' >/dev/null
+r=$(mpv '{"command":["get_property","pause"]}')
+case $(jq -r '.data' <<<"${r:-{\}}" 2>/dev/null) in
+  true) echo '{"state":"paused"}' ;;
+  false) echo '{"state":"playing"}' ;;
+  *) echo '{"state":"none"}' ;;
+esac

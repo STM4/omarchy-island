@@ -40,6 +40,8 @@ QtObject {
   readonly property color outline: pick("dark_foreground", "#938f99")
   readonly property color outlineVariant: pick("muted", "#49454f")
   readonly property color error: pick("red", "#ffb4ab")
+  // Micro en cours d'utilisation (le point orange d'iOS / macOS)
+  readonly property color warning: pick("orange", pick("yellow", "#ffb86c"))
 
   readonly property string font: "Rubik"
   readonly property string icons: "JetBrainsMono Nerd Font"

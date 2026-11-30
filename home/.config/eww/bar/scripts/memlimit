@@ -1,0 +1,155 @@
+#!/usr/bin/python3 -I
+"""Limiteur de RAM par application, à chaud (cgroups v2 via systemd, sans relancer l'appli).
+  memlimit status             -> JSON [{name, mem, procs, limit, state, rule}]  (mem = Pss en octets ; limit = limite voulue en octets, 0 = aucune ;
+                                 state = "active" (processus dans le scope) | "pending" (règle pas encore applicable) | "")
+  memlimit set <nom> <Go|off> -> pose (ou retire) la limite de l'application <nom> : JSON {ok, moved, error, note}
+Une « application » = les processus du même exécutable (ex. tous ceux de firefox). Ils sont déplacés dans le scope
+memlimit-<nom>.scope (créé avec Delegate, on peut y ajouter des processus) où MemoryHigh est une limite SOUPLE :
+au-delà, le noyau ralentit l'appli et pousse ses pages vers le swap, sans rien tuer. Les processus lancés ensuite
+par l'appli restent dans le scope.
+POINT CLÉ : déplacer un processus ne déplace pas la mémoire qu'il a DÉJÀ allouée (elle reste comptée dans son ancien
+cgroup, vérifié : 600 Mo alloués avant le déplacement ne figurent pas dans memory.current du scope). MemoryHigh ne
+compte donc que les allocations d'après : on le règle à (limite voulue − mémoire déjà hors du scope). Si l'appli est déjà
+au-dessus (reste < 256 Mo), on ne la freine pas (elle saccaderait sans rien gagner) : la règle attend le prochain lancement.
+Règles dans ~/.local/state/omarchy/ram-limits.json, réappliquées (et MemoryHigh recalculé) à chaque `status`.
+shortcut: pas de démon : une appli relancée n'est reprise que si `status` tourne (panneau ouvert) pendant qu'elle est encore petite ;
+pas de limite dure (MemoryMax tuerait des onglets)."""
+import json, os, re, subprocess, sys, time
+
+RULES = os.path.expanduser("~/.local/state/omarchy/ram-limits.json")
+DENY = {"Hyprland", "quickshell", "systemd", "dbus-daemon", "dbus-broker", "pipewire", "pipewire-pulse", "wireplumber",
+        "Xwayland", "polkitd", "zsh", "bash", "sh", "fish", "tmux"}   # sessions et services : jamais ralentis
+BUS = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager"]
+UID = os.getuid()
+GIB = 1073741824
+MIN_HIGH = 128 * 1048576   # en dessous, le scope passerait son temps à swapper ses propres pages
+
+def run(*a):
+    return subprocess.run(a, capture_output=True, text=True)
+
+def rules():
+    try:
+        return {k: float(v) for k, v in json.load(open(RULES)).items()}
+    except Exception:
+        return {}
+
+def save_rules(r):
+    os.makedirs(os.path.dirname(RULES), exist_ok=True)
+    json.dump(r, open(RULES, "w"))
+
+def unit(name):
+    return "memlimit-" + re.sub(r"[^A-Za-z0-9_.-]", "_", name) + ".scope"
+
+def groups():
+    """{exe: [pid, ...]} pour les processus de l'utilisateur (hors noyau, hors DENY)."""
+    g = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != UID:
+                continue
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe")).replace(" (deleted)", "")
+        except OSError:
+            continue   # processus noyau (pas d'exe) ou disparu
+        if exe and exe not in DENY:
+            g.setdefault(exe, []).append(int(pid))
+    return g
+
+def pss(pid):
+    try:
+        for line in open(f"/proc/{pid}/smaps_rollup"):
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+def cgroup_unit(pid):
+    try:
+        return open(f"/proc/{pid}/cgroup").read().strip().split("/")[-1]
+    except OSError:
+        return ""
+
+def scopes():
+    """{unité: {high, cur}} des scopes memlimit-* actifs."""
+    units = [l.split()[0] for l in run("systemctl", "--user", "list-units", "memlimit-*.scope", "--no-legend", "--plain").stdout.splitlines() if l.strip()]
+    out = {}
+    if units:
+        for block in run("systemctl", "--user", "show", *units, "-p", "Id", "-p", "MemoryHigh", "-p", "MemoryCurrent").stdout.split("\n\n"):
+            d = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+            if "Id" in d:
+                out[d["Id"]] = {"high": int(d["MemoryHigh"]) if d.get("MemoryHigh", "").isdigit() else 0,
+                                "cur": int(d["MemoryCurrent"]) if d.get("MemoryCurrent", "").isdigit() else 0}
+    return out
+
+def target_high(pids, cur, gib):
+    """MemoryHigh voulu : limite − mémoire de l'appli qui n'est pas comptée dans le scope."""
+    elsewhere = max(0, sum(pss(p) for p in pids) - cur)
+    return int(gib * GIB) - elsewhere
+
+def apply(name, pids, gib, sc):
+    """Met l'appli sous limite. Renvoie (déplacés, erreur, note). sc = scopes() courant."""
+    u = unit(name)
+    info = sc.get(u)
+    high = target_high(pids, info["cur"] if info else 0, gib)
+    if high < MIN_HIGH:
+        return 0, "", "%s utilise déjà %.1f Go : limite enregistrée, appliquée à son prochain lancement" % (name, sum(pss(p) for p in pids) / GIB)
+    if not info:
+        r = run(*BUS, "StartTransientUnit", "ssa(sv)a(sa(sv))", u, "fail", "4", "PIDs", "au", str(len(pids)), *map(str, pids),
+                "Description", "s", "Limite de RAM : " + name, "MemoryHigh", "t", str(high), "Delegate", "b", "true", "0")
+        if r.returncode:
+            return 0, r.stderr.strip(), ""
+        for _ in range(40):   # systemd termine le déplacement un instant après la réponse
+            if cgroup_unit(pids[0]) == u:
+                break
+            time.sleep(0.05)
+        return len(pids), "", ""
+    todo = [p for p in pids if cgroup_unit(p) != u]
+    moved = 0
+    for i in range(0, len(todo), 50):   # par lots : un pid disparu ne fait échouer que son lot
+        chunk = todo[i:i + 50]
+        if run(*BUS, "AttachProcessesToUnit", "ssau", u, "", str(len(chunk)), *map(str, chunk)).returncode == 0:
+            moved += len(chunk)
+    r = run("systemctl", "--user", "set-property", "--runtime", u, "MemoryHigh=%d" % high)
+    return moved, (r.stderr.strip() if r.returncode else ""), ""
+
+def release(name):
+    u = unit(name)
+    if u in scopes():
+        run("systemctl", "--user", "set-property", "--runtime", u, "MemoryHigh=infinity")
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+if cmd == "status":
+    g, r, sc = groups(), rules(), scopes()
+    for name, gib in r.items():   # réapplique les règles : processus pas encore dans le scope, MemoryHigh recalculé
+        pids = g.get(name, [])
+        if pids:
+            apply(name, pids, gib, sc)
+    sc = scopes()
+    rows = []
+    for name, pids in g.items():
+        mem = sum(pss(p) for p in pids)
+        if mem >= 150 * 1048576 or name in r:
+            inside = any(cgroup_unit(p) == unit(name) for p in pids)
+            rows.append({"name": name, "mem": mem, "procs": len(pids), "limit": int(r[name] * GIB) if name in r else 0,
+                         "state": ("active" if inside else "pending") if name in r else "", "rule": name in r})
+    print(json.dumps(sorted(rows, key=lambda x: -x["mem"])[:14]))
+elif cmd == "set" and len(sys.argv) == 4:
+    name, val = sys.argv[2], sys.argv[3]
+    r = rules()
+    if name in DENY or (name not in groups() and name not in r):
+        print(json.dumps({"ok": False, "error": "application inconnue ou protégée"})); sys.exit(0)
+    if val == "off":
+        r.pop(name, None); save_rules(r); release(name)
+        print(json.dumps({"ok": True, "moved": 0, "error": "", "note": ""})); sys.exit(0)
+    try:
+        gib = float(val)
+        if not 0.25 <= gib <= 256:
+            raise ValueError
+    except ValueError:
+        print(json.dumps({"ok": False, "error": "limite invalide (0,25 à 256 Go ou off)"})); sys.exit(0)
+    moved, err, note = apply(name, groups().get(name, []), gib, scopes())
+    if not err:
+        r[name] = gib; save_rules(r)
+    print(json.dumps({"ok": not err, "moved": moved, "error": err, "note": note}))
+else:
+    print(__doc__); sys.exit(2)

@@ -1,0 +1,25 @@
+#!/bin/bash
+# JSON pour l'onglet Thèmes de l'îlot : [{id, name, preview, current}] ; un thème de ~/.config/omarchy/themes
+# remplace celui d'Omarchy du même nom, comme dans omarchy-theme-list.
+cur=${THEME_OVERRIDE:-$(cat ~/.local/state/omarchy/current/theme.name 2>/dev/null)}
+# themes bg : fonds du thème actif [{path, thumb, video, current}], avec les vignettes du sélecteur de fonds
+# d'Omarchy (même cache, vidéos comprises ; thumb finit par .failed si la vignette d'une vidéo a échoué)
+if [ "$1" = bg ]; then
+  omarchy-menu-images --print-rows ~/.local/state/omarchy/current/theme/backgrounds ~/.config/omarchy/backgrounds/"$cur" \
+    | jq -Rsc --arg bg "$(readlink -f ~/.local/state/omarchy/current/background)" '
+      [split("\n")[] | select(. != "") | split("\t")
+       | {path: .[0], thumb: .[1], video: (.[0] | test("\\.(mp4|m4v|mov|webm|mkv|avi)$"; "i")), current: (.[0] == $bg)}]
+      # image fixe jumelle d une vidéo du même nom (sa première image) : masquée, sauf si c est le fond actuel
+      | (map(select(.video) | .path | sub("\\.[^.]+$"; ""))) as $vids
+      | map(select(.video or .current or ((.path | sub("\\.[^.]+$"; "")) as $b | $vids | index($b) | not)))'
+  exit
+fi
+for d in "${OMARCHY_PATH:-/usr/share/omarchy}"/themes/*/ ~/.config/omarchy/themes/*/; do
+  d=${d%/}
+  [ -f "$d/colors.toml" ] || continue  # reste d'un thème retiré (ex. osaka-jade : juste une vidéo d'intro)
+  p="$d/preview.png"; [ -f "$p" ] || p=$(find -L "$d/backgrounds" -maxdepth 1 -type f -regex '.*\.\(png\|jpe?g\|webp\)' 2>/dev/null | sort | head -1)
+  printf '%s\t%s\n' "${d##*/}" "$p"
+done | jq -Rsc --arg cur "$cur" '
+  [split("\n")[] | select(. != "") | split("\t") | {id: .[0], preview: .[1]}]
+  | reduce .[] as $t ({}; .[$t.id] = $t) | [.[]] | sort_by(.id)
+  | map(. + {current: (.id == $cur), name: (.id | split("-") | map((.[:1] | ascii_upcase) + .[1:]) | join(" "))})'

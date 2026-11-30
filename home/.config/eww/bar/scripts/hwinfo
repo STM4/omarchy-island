@@ -1,0 +1,106 @@
+#!/bin/bash
+# Détails d'un composant pour le panneau de l'onglet Performance (clic sur un anneau ou une tuile).
+# hwinfo <cpu|ram|gpu|vram|ssd|board> -> {"rows": [[libellé, valeur]...], "procs": [[nom, valeur]...]}
+# Barrettes : udev (systemd dmi_memory_id) expose le DMI type 17 sans root ; pas de timings (SPD).
+
+gpu=$(for c in /sys/class/drm/card[0-9]/device; do echo "$(cat "$c/mem_info_vram_total" 2>/dev/null || echo 0) $c"; done | sort -n | tail -1 | cut -d' ' -f2)
+hw=$(echo "$gpu"/hwmon/hwmon*)
+r() { tr -s ' ' <"$1" 2>/dev/null | sed 's/ *$//'; }
+lscpu_f() { lscpu | sed -n "s/^$1: *//p"; }
+# Processus les plus gourmands : ps trié sur la colonne $1, valeur affichée par $2 (awk)
+# (comm peut contenir des espaces : la valeur passe en premier)
+top_ps() { ps -eo "$1",comm --sort=-"$1" --no-headers | head -6 | awk "{ v = \$1; sub(/^ *[^ ]+ +/, \"\"); printf \"%s\t%s\n\", \$0, $2 }"; }
+# "version · installé le JJ/MM/AAAA" d'un paquet pacman
+pkg() { LC_ALL=C pacman -Qi "$1" 2>/dev/null | awk -F' *: ' '/^Version/ { v = $2 } /^Install Date/ { d = $2 } END { print v "\t" d }' |
+  { IFS=$'\t' read -r v d; [ -n "$v" ] && echo "${v#*:} · installé le $(date -d "$d" +%d/%m/%Y)"; }; }
+rows() { jq -Rn '[inputs | select(length > 0) | split("\t")]'; }
+
+case "$1" in
+cpu)
+  rows=$(printf '%s\t%s\n' \
+    "Modèle" "$(lscpu_f 'Model name')" \
+    "Cœurs / threads" "$(lscpu_f 'Core(s) per socket') / $(nproc)" \
+    "Fréquence max" "$(lscpu_f 'CPU max MHz' | awk '{ printf "%.2f GHz", $1 / 1000 }')" \
+    "Fréquence moyenne" "$(awk '/cpu MHz/ { s += $4; n++ } END { printf "%.2f GHz", s / n / 1000 }' /proc/cpuinfo)" \
+    "Cœur le plus rapide" "$(awk '/cpu MHz/ { if ($4 > m) m = $4 } END { printf "%.2f GHz", m / 1000 }' /proc/cpuinfo)" \
+    "Cache L2 / L3" "$(lscpu_f 'L2 cache' | cut -d' ' -f1,2) / $(lscpu_f 'L3 cache' | cut -d' ' -f1,2)" \
+    "Charge (1 / 5 / 15 min)" "$(cut -d' ' -f1-3 /proc/loadavg | sed 's/ / · /g')" \
+    "Gouverneur" "$(r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)" | rows)
+  procs=$(top_ps pcpu 'v " %"' | rows) ;;
+ram)
+  rows=$(
+    # Barrettes présentes : vitesse configurée (XMP/EXPO) et nominale JEDEC, modèle, emplacement
+    udevadm info /sys/devices/virtual/dmi/id 2>/dev/null | sed -n 's/^E: MEMORY_DEVICE_\([0-9]*\)_\([A-Z_]*\)=\(.*\)/\1\t\2\t\3/p' | awk -F'\t' '
+      { v[$1, $2] = $3; if (!($1 in seen)) { seen[$1]; ids[n++] = $1 } }
+      END {
+        for (i = 0; i < n; i++) { d = ids[i]; if (v[d, "SIZE"] == "") continue
+          k++; cfg = v[d, "CONFIGURED_SPEED_MTS"]; jedec = v[d, "SPEED_MTS"]; part = v[d, "PART_NUMBER"]; type = v[d, "TYPE"]
+          size = v[d, "SIZE"] / 1073741824; slots = slots (slots ? ", " : "") substr(v[d, "BANK_LOCATOR"], length(v[d, "BANK_LOCATOR"])) substr(v[d, "LOCATOR"], length(v[d, "LOCATOR"])) }
+        if (k) {
+          printf "Vitesse\t%s MT/s (JEDEC %s)\n", cfg, jedec
+          printf "Barrettes\t%d × %d Go %s · %s\n", k, size, type, part
+          printf "Emplacements\t%d / %d occupés · %s\n", k, n, slots
+        }
+      }'
+    awk '/^(MemTotal|MemAvailable|Cached|Buffers|Shmem|SwapTotal|SwapFree):/ { m[$1] = $2 / 1048576 }
+    END {
+      printf "Utilisée\t%.1f / %.0f Go\n", m["MemTotal:"] - m["MemAvailable:"], m["MemTotal:"]
+      printf "Disponible\t%.1f Go\n", m["MemAvailable:"]
+      printf "Cache disque\t%.1f Go\n", m["Cached:"] + m["Buffers:"]
+      printf "Partagée\t%.1f Go\n", m["Shmem:"]
+      printf "Swap utilisé\t%.1f / %.0f Go\n", m["SwapTotal:"] - m["SwapFree:"], m["SwapTotal:"]
+    }' /proc/meminfo
+    awk 'NR > 1 { printf "Swap %s\t%s · %.1f Go\n", ($2 == "partition" ? "zram" : "fichier"), $1, $3 / 1048576 }' /proc/swaps)
+  rows=$(echo "$rows" | rows)
+  procs=$(top_ps rss 'sprintf("%.1f Go", v / 1048576)' | rows) ;;
+gpu)
+  rows=$(printf '%s\t%s\n' \
+    "Modèle" "$(lspci -s "$(basename "$(readlink -f "$gpu")")" | sed 's/.*\[AMD\/ATI\] //')" \
+    "Pilote" "$(basename "$(readlink -f "$gpu/driver")") · VBIOS $(r "$gpu/vbios_version")" \
+    "Fréquence cœur" "$(awk '{ printf "%d MHz", $1 / 1000000 }' "$hw/freq1_input" 2>/dev/null)" \
+    "Fréquence mémoire" "$(awk '{ printf "%d MHz", $1 / 1000000 }' "$hw/freq2_input" 2>/dev/null)" \
+    "Puissance" "$(awk '{ p = $1 } END { printf "%d W", p / 1000000 }' "$hw/power1_average" 2>/dev/null) / $(awk '{ printf "%d W", $1 / 1000000 }' "$hw/power1_cap" 2>/dev/null)" \
+    "Températures" "$(for t in 1 2 3; do awk '{ printf "%d° ", $1 / 1000 }' "$hw/temp${t}_input" 2>/dev/null; done | sed 's/ $//; s/ / · /g') (bord · jonction · mémoire)" \
+    "Ventilateur" "$(r "$hw/fan1_input") tr/min" \
+    "PCIe" "$(r "$gpu/current_link_speed") x$(r "$gpu/current_link_width")" \
+    "Noyau (amdgpu)" "$(pkg "$(pacman -Qqo "/usr/lib/modules/$(uname -r)/vmlinuz" 2>/dev/null)")" \
+    "Mesa (OpenGL)" "$(pkg mesa)" \
+    "RADV (Vulkan)" "$(pkg vulkan-radeon)" \
+    "Firmware amdgpu" "$(pkg linux-firmware-amdgpu)" | rows)
+  procs="[]" ;;
+vram)
+  # VRAM par processus : fdinfo DRM (drm-memory-vram), dédupliqué par drm-client-id ; seulement mes processus
+  procs=$(grep -H -e '^drm-client-id:' -e '^drm-memory-vram:' /proc/[0-9]*/fdinfo/* 2>/dev/null |
+    awk -F'[:/ \t]+' '{ f = $3 "/" $5 } /client-id/ { c[f] = $NF } /memory-vram/ { v[f] = $(NF-1) }
+      END { for (f in c) if (v[f] > 0 && !seen[c[f]]++) { split(f, a, "/"); s[a[1]] += v[f] } for (p in s) print s[p], p }' |
+    sort -rn | head -6 | while read -r kib pid; do
+      printf '%s\t%s\n' "$(cat "/proc/$pid/comm" 2>/dev/null)" "$(awk -v k="$kib" 'BEGIN { printf "%.2f Go", k / 1048576 }')"
+    done | rows)
+  rows=$(printf '%s\t%s\n' \
+    "Utilisée" "$(awk -v t="$(r "$gpu/mem_info_vram_total")" '{ printf "%.1f / %.0f Go", $1 / 1073741824, t / 1073741824 }' "$gpu/mem_info_vram_used")" \
+    "Mémoire visible CPU" "$(awk '{ printf "%.1f Go", $1 / 1073741824 }' "$gpu/mem_info_vis_vram_used") utilisés" \
+    "GTT (RAM partagée)" "$(awk -v t="$(r "$gpu/mem_info_gtt_total")" '{ printf "%.1f / %.0f Go", $1 / 1073741824, t / 1073741824 }' "$gpu/mem_info_gtt_used")" \
+    "Fabricant puces" "$(r "$gpu/mem_info_vram_vendor")" \
+    "Température" "$(awk '{ printf "%d°", $1 / 1000 }' "$hw/temp3_input" 2>/dev/null)" | rows) ;;
+ssd)
+  # Tous les disques (NVMe et SATA, sans loop ni zram) ; température des NVMe par leur hwmon
+  rows=$(lsblk -dnbo NAME,SIZE,MODEL -e 7,251,252 | while read -r name size model; do
+      t=$(awk '{ printf " · %d°", $1 / 1000 }' /sys/block/"$name"/device/hwmon*/temp1_input 2>/dev/null)
+      printf '%s\t%s · %.0f Go%s\n' "$name" "$model" "$(awk -v b="$size" 'BEGIN { print b / 1e9 }')" "$t"
+    done
+    # Un seul point de montage par partition (sous-volumes btrfs = même source)
+    df -h --output=source,target,used,size,pcent -t ext4 -t btrfs -t xfs -t vfat -t ntfs3 -t exfat | awk 'NR > 1 && !seen[$1]++ { printf "%s\t%s / %s (%s)\n", $2, $3, $4, $5 }')
+  rows=$(echo "$rows" | rows); procs="[]" ;;
+board)
+  rows=$({ printf '%s\t%s\n' \
+    "Carte mère" "$(r /sys/class/dmi/id/board_vendor) $(r /sys/class/dmi/id/board_name)" \
+    "BIOS" "$(r /sys/class/dmi/id/bios_version) · $(r /sys/class/dmi/id/bios_date)" \
+    "Noyau" "$(uname -r)" \
+    "Allumé depuis" "$(uptime -p | sed 's/up //')"
+    sensors -j 2>/dev/null | jq -r 'to_entries[] | select(.key | startswith("nct")) | .value | to_entries[]
+      | select(.key | test("SYSTIN|CPUTIN|AUXTIN0")) | "\(.key)\t\([.value | to_entries[] | select(.key | endswith("_input")) | .value][0] | round)°"'; } | rows)
+  procs="[]" ;;
+*) echo '{"rows": [], "procs": []}'; exit ;;
+esac
+
+jq -nc --argjson rows "$rows" --argjson procs "$procs" '{rows: $rows, procs: $procs}'

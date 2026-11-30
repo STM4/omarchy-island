@@ -1,0 +1,388 @@
+#!/usr/bin/python3 -I
+"""Outils des agents IA de l'îlot.
+  agent-tool run <outil> '<json des arguments>'  -> JSON {ok, output}   (read_file, list_dir, tree, dir_sizes, find_files, search_files, write_file, edit_file, make_dir, delete_path, run_shell, web_search, web_fetch)
+  agent-tool skills                             -> JSON [{name, desc}]  (skills locaux ~/.claude/skills)
+  agent-tool skill <nom>                        -> texte du SKILL.md sans son en-tête (8 Ko max)
+write_file / edit_file : l'îlot demande TOUJOURS confirmation ; ici on borne aux fichiers du dossier personnel, hors secrets,
+write_file ne remplace jamais un fichier existant, edit_file exige un extrait unique.
+Lecture seule (read_file, list_dir, search_files) : refuse les dossiers et fichiers de secrets. run_shell : l'îlot demande
+TOUJOURS confirmation avant d'appeler cet outil ; ici on refuse en plus sudo, borne la durée (30 s) et la sortie (8 Ko).
+Internet : web_search interroge SearXNG en local (SEARXNG_URL, défaut http://127.0.0.1:8888, conteneur docker « searxng ») ;
+web_fetch télécharge une page http(s) et en extrait le texte et jusqu'à 40 liens (pour naviguer de page en page), en refusant localhost et les adresses privées (à chaque redirection).
+shortcut: web_fetch vérifie l'adresse puis laisse urllib la résoudre de nouveau (fenêtre de « DNS rebinding » théorique) ;
+la liste de secrets est une liste noire de chemins courants, pas une garantie ; run_shell n'est pas un bac à sable
+(c'est la confirmation de l'utilisateur qui protège, pas ce script)."""
+import html.parser, ipaddress, json, os, re, socket, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+HOME = os.path.expanduser("~")
+MAX_READ = 100_000    # octets lus par read_file
+MAX_WRITE = 200_000   # octets écrits par write_file
+MAX_OUT = 8_000       # caractères renvoyés au modèle pour run_shell et search_files
+SECRET = re.compile(r"(/\.ssh/|/\.gnupg/|/\.aws/|/\.kube/|/\.mozilla/|/\.config/(chromium|google-chrome|BraveSoftware)/|/\.password-store/|"
+                    r"/etc/shadow|/etc/sudoers|id_(rsa|ed25519|ecdsa)|\.env($|\.)|\.netrc|credentials|secret|token|\.pem$|\.key$|api[_-]?key)", re.I)
+
+def out(ok, output):
+    print(json.dumps({"ok": ok, "output": output}, ensure_ascii=False))
+    sys.exit(0)
+
+HOME_ALIASES = {"", ".", "~", "home", "$home", "dossier personnel", "mon dossier personnel", "dossier home", "répertoire personnel"}
+
+def resolve(path):
+    path = (path or "").strip()
+    if path.lower() in HOME_ALIASES:
+        path = HOME   # les petits modèles écrivent parfois « dossier personnel » à la place du chemin
+    p = os.path.expanduser(path)
+    p = os.path.realpath(p if os.path.isabs(p) else os.path.join(HOME, p))
+    if SECRET.search(p + ("/" if os.path.isdir(p) else "")):
+        out(False, "accès refusé : chemin sensible (%s)" % p)
+    return p
+
+def tool_read_file(a):
+    p = resolve(a.get("path"))
+    if not os.path.isfile(p):
+        out(False, "fichier introuvable : " + p)
+    raw = open(p, "rb").read(MAX_READ + 1)
+    if b"\0" in raw[:8192]:
+        out(False, "fichier binaire")
+    text = raw[:MAX_READ].decode("utf-8", "replace")
+    out(True, text + ("\n[... tronqué à 100 Ko]" if len(raw) > MAX_READ else ""))
+
+def tool_list_dir(a):
+    p = resolve(a.get("path"))
+    if not os.path.isdir(p):
+        out(False, "dossier introuvable : " + p)
+    rows = []
+    for n in sorted(os.listdir(p))[:300]:
+        full = os.path.join(p, n)
+        if SECRET.search(full):
+            continue
+        rows.append(n + ("/" if os.path.isdir(full) else ""))
+    out(True, "\n".join(rows) or "(vide)")
+
+NOISE = {".git", "node_modules", "__pycache__", ".cache", ".venv", "venv", ".mypy_cache", ".pytest_cache", "target", ".npm", ".cargo", ".rustup", ".gradle"}
+MAX_TREE = 12_000
+
+def walk_dirs(root, show_hidden):
+    """Sous-dossiers triés, sans bruit (.git, node_modules…), sans secrets, sans suivre les liens."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return [], []
+    dirs, files = [], []
+    for n in names:
+        full = os.path.join(root, n)
+        if SECRET.search(full + ("/" if os.path.isdir(full) else "")):
+            continue
+        if n.startswith(".") and not show_hidden:
+            continue
+        if os.path.isdir(full) and not os.path.islink(full):
+            if n in NOISE:
+                files.append(n + "/ (ignoré)")
+            else:
+                dirs.append(n)
+        else:
+            files.append(n + (" -> lien" if os.path.islink(full) else ""))
+    return dirs, files
+
+def tool_tree(a):
+    p = resolve(a.get("path") or HOME)
+    if not os.path.isdir(p):
+        out(False, "dossier introuvable : " + p)
+    depth = max(1, min(int(a.get("depth") or 3), 6))
+    hidden = bool(a.get("show_hidden"))
+    lines, count = [p + "/"], [0]
+    def rec(d, level):
+        dirs, files = walk_dirs(d, hidden)
+        pad = "  " * level
+        if level > depth:
+            if dirs or files:
+                lines.append("%s… (%d dossiers, %d fichiers)" % (pad, len(dirs), len(files)))
+            return
+        for n in dirs:
+            if count[0] >= 400:
+                return
+            count[0] += 1
+            lines.append("%s%s/" % (pad, n))
+            rec(os.path.join(d, n), level + 1)
+        shown = files[:15]
+        for n in shown:
+            count[0] += 1
+            lines.append(pad + n)
+        if len(files) > len(shown):
+            lines.append("%s… +%d fichiers" % (pad, len(files) - len(shown)))
+    rec(p, 1)
+    text = "\n".join(lines)
+    if count[0] >= 400 or len(text) > MAX_TREE:
+        text = text[:MAX_TREE] + "\n[... tronqué : réduis depth ou cible un sous-dossier]"
+    out(True, text)
+
+def human(kb):
+    for u in ("Ko", "Mo", "Go", "To"):
+        if kb < 1024 or u == "To":
+            return "%.1f %s" % (kb, u)
+        kb /= 1024
+
+def tool_dir_sizes(a):
+    p = resolve(a.get("path") or HOME)
+    if not os.path.isdir(p):
+        out(False, "dossier introuvable : " + p)
+    try:
+        r = subprocess.run(["du", "-d1", "-k", "-x", p], capture_output=True, text=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        out(False, "trop long (25 s) : cible un sous-dossier plus petit")
+    rows = []
+    for line in r.stdout.splitlines():
+        kb, _, path = line.partition("\t")
+        if kb.isdigit() and not SECRET.search(path + "/"):
+            rows.append((int(kb), path))
+    rows.sort(reverse=True)
+    out(True, "\n".join("%10s  %s" % (human(kb), path) for kb, path in rows[:40]) or "vide")
+
+def tool_find_files(a):
+    import fnmatch, time
+    pat = (a.get("pattern") or "").strip().lower()
+    if not pat:
+        out(False, "pattern manquant (glob, ex. *.py)")
+    root = resolve(a.get("path") or HOME)
+    hidden = bool(a.get("show_hidden"))
+    found, t0 = [], time.time()
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(n for n in dirs if n not in NOISE and (hidden or not n.startswith(".")) and not SECRET.search(os.path.join(d, n) + "/"))
+        for n in sorted(files) + dirs:
+            if fnmatch.fnmatch(n.lower(), pat) and not SECRET.search(os.path.join(d, n)):
+                found.append(os.path.join(d, n))
+        if len(found) >= 200 or time.time() - t0 > 20:
+            break
+    out(True, "\n".join(found[:200]) + ("\n[... limite atteinte]" if len(found) >= 200 or time.time() - t0 > 20 else "") if found else "aucun résultat")
+
+def tool_search_files(a):
+    pat = a.get("pattern") or ""
+    if not pat:
+        out(False, "pattern manquant")
+    p = resolve(a.get("path") or HOME)
+    r = subprocess.run(["rg", "-n", "--no-heading", "-I", "--max-columns", "200", "--max-count", "5", "-g", "!.git", "-g", "!node_modules",
+                        "--glob", "!*secret*", "--glob", "!*token*", "--glob", "!*.env*", "--glob", "!*credentials*", "-e", pat, p],
+                       capture_output=True, text=True, timeout=25)
+    lines = r.stdout.splitlines()[:100]
+    out(True, ("\n".join(lines))[:MAX_OUT] or "aucun résultat")
+
+def tool_run_shell(a):
+    cmd = (a.get("command") or "").strip()
+    if not cmd:
+        out(False, "commande manquante")
+    if re.search(r"(^|[\s;&|(`])sudo(\s|$)|\bpkexec\b|\bdoas\b", cmd):
+        out(False, "sudo n'est pas autorisé pour les agents")
+    try:
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30, cwd=HOME)
+    except subprocess.TimeoutExpired:
+        out(False, "délai dépassé (30 s), commande interrompue")
+    text = (r.stdout + (("\n[stderr]\n" + r.stderr) if r.stderr else ""))[:MAX_OUT]
+    out(r.returncode == 0, "[code %d]\n%s" % (r.returncode, text))
+
+def write_target(a):
+    p = resolve(a.get("path"))
+    if not a.get("path"):
+        out(False, "chemin manquant")
+    if not (p + "/").startswith(HOME + "/"):
+        out(False, "écriture refusée hors du dossier personnel : " + p)
+    return p
+
+def tool_write_file(a):
+    p = write_target(a)
+    content = a.get("content")
+    if not isinstance(content, str):
+        out(False, "contenu manquant")
+    if len(content.encode()) > MAX_WRITE:
+        out(False, "contenu trop gros (200 Ko max)")
+    if os.path.lexists(p):
+        out(False, "le fichier existe déjà : utilise edit_file pour le modifier (%s)" % p)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "w", encoding="utf-8").write(content)
+    out(True, "fichier créé : %s (%d octets)" % (p, len(content.encode())))
+
+def tool_make_dir(a):
+    p = write_target(a)
+    if os.path.isdir(p):
+        out(True, "le dossier existe déjà : " + p)
+    if os.path.lexists(p):
+        out(False, "un fichier porte déjà ce nom : " + p)
+    os.makedirs(p)
+    out(True, "dossier créé : " + p)
+
+def tool_delete_path(a):
+    """Met un fichier ou un dossier (avec son contenu) à la corbeille (gio trash) : récupérable. Le lien symbolique est supprimé lui-même, pas sa cible."""
+    raw = (a.get("path") or "").strip()
+    if not raw:
+        out(False, "chemin manquant")
+    q = os.path.expanduser(raw)
+    q = os.path.normpath(q if os.path.isabs(q) else os.path.join(HOME, q))
+    target = os.path.join(os.path.realpath(os.path.dirname(q)), os.path.basename(q))
+    if not (target + "/").startswith(HOME + "/") or target == HOME:
+        out(False, "suppression refusée hors du dossier personnel : " + target)
+    if SECRET.search(target + ("/" if os.path.isdir(target) else "")):
+        out(False, "accès refusé : chemin sensible (%s)" % target)
+    if os.path.dirname(target) == HOME and os.path.basename(target).startswith("."):
+        out(False, "suppression refusée : dossier de configuration (%s)" % target)
+    if not os.path.lexists(target):
+        out(False, "introuvable : " + target)
+    n = 1
+    if os.path.isdir(target) and not os.path.islink(target):
+        n = sum(len(d) + len(f) for _, d, f in os.walk(target)) + 1
+    r = subprocess.run(["gio", "trash", "--", target], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        out(False, "échec de la mise à la corbeille : " + (r.stderr.strip() or "gio trash"))
+    out(True, "mis à la corbeille : %s (%d élément%s)" % (target, n, "s" if n > 1 else ""))
+
+def tool_edit_file(a):
+    p = write_target(a)
+    old, new = a.get("old_string"), a.get("new_string")
+    if not isinstance(old, str) or not old or not isinstance(new, str):
+        out(False, "old_string (non vide) et new_string requis")
+    if not os.path.isfile(p):
+        out(False, "fichier introuvable : " + p)
+    text = open(p, encoding="utf-8").read()
+    n = text.count(old)
+    if n != 1:
+        out(False, "old_string doit apparaître exactement une fois (trouvé %d) : ajoute du contexte autour" % n)
+    new_text = text.replace(old, new, 1)
+    if len(new_text.encode()) > MAX_WRITE * 5:
+        out(False, "résultat trop gros")
+    open(p, "w", encoding="utf-8").write(new_text)
+    out(True, "fichier modifié : " + p)
+
+SEARX = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888").rstrip("/")
+UA = "Mozilla/5.0 (X11; Linux x86_64) agent-tool"
+MAX_PAGE = 2 * 1024 * 1024   # octets téléchargés par web_fetch
+MAX_WEB = 12_000             # caractères de texte renvoyés au modèle
+MAX_LINKS = 40               # liens renvoyés à la suite du texte
+
+def tool_web_search(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        out(False, "requête manquante")
+    url = SEARX + "/search?" + urllib.parse.urlencode({"q": q, "format": "json", "safesearch": 0})
+    try:
+        d = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=20))
+    except Exception as e:
+        out(False, "SearXNG injoignable sur %s (docker start searxng ?) : %s" % (SEARX, getattr(e, "reason", e)))
+    rows = ["%d. %s\n   %s\n   %s" % (i + 1, r.get("title", ""), r.get("url", ""), (r.get("content") or "")[:220].replace("\n", " "))
+            for i, r in enumerate(d.get("results", [])[:8])]
+    out(True, "\n".join(rows) or "aucun résultat")
+
+class _Text(html.parser.HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "head", "template"}
+    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "pre", "blockquote", "table"}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.skip, self.title, self._in_title = [], 0, "", False
+        self.links, self._href, self._atext = [], None, []   # liens [(texte, href)] pour naviguer de page en page
+    def handle_starttag(self, tag, attrs):
+        if tag == "title": self._in_title = True
+        if tag == "a" and not self.skip:
+            self._href, self._atext = dict(attrs).get("href"), []
+        if tag in self.SKIP: self.skip += 1
+        if tag in self.BLOCK: self.parts.append("\n")
+    def handle_endtag(self, tag):
+        if tag == "title": self._in_title = False
+        if tag == "a" and self._href is not None:
+            self.links.append((" ".join("".join(self._atext).split()), self._href))
+            self._href = None
+        if tag in self.SKIP and self.skip: self.skip -= 1
+        if tag in self.BLOCK: self.parts.append("\n")
+    def handle_data(self, data):
+        if self._in_title: self.title += data
+        elif not self.skip:
+            self.parts.append(data)
+            if self._href is not None: self._atext.append(data)
+
+def public_host(host):
+    """Refuse localhost et toute adresse privée, loopback, link-local, multicast ou réservée."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        out(False, "adresse introuvable : " + str(host))
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            out(False, "adresse locale ou privée refusée : %s (%s)" % (host, ip))
+
+class _Guard(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u = urllib.parse.urlparse(newurl)
+        if u.scheme not in ("http", "https"):
+            out(False, "redirection refusée vers " + newurl[:80])
+        public_host(u.hostname)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def tool_web_fetch(a):
+    url = (a.get("url") or "").strip()
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        out(False, "URL http(s) attendue")
+    public_host(u.hostname)
+    try:
+        r = urllib.request.build_opener(_Guard).open(urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "fr,en;q=0.8"}), timeout=20)
+        ctype = r.headers.get_content_type()
+        if not (ctype.startswith("text/") or ctype in ("application/xhtml+xml", "application/json", "application/xml")):
+            out(False, "type non pris en charge : " + ctype)
+        raw = r.read(MAX_PAGE)
+    except urllib.error.HTTPError as e:
+        out(False, "HTTP %d" % e.code)
+    except Exception as e:
+        out(False, "téléchargement impossible : %s" % getattr(e, "reason", e))
+    text = raw.decode(r.headers.get_content_charset() or "utf-8", "replace")
+    if ctype in ("text/html", "application/xhtml+xml"):
+        p = _Text(); p.feed(text)
+        body = re.sub(r"\n\s*\n+", "\n\n", re.sub(r"[ \t\r\f\v]+", " ", "".join(p.parts))).strip()
+        text = (p.title.strip() + "\n\n" if p.title.strip() else "") + body
+        # Liens de la page (adresses absolues, sans doublon ni ancre ni javascript:/mailto:) : le modèle peut les ouvrir avec web_fetch
+        seen, links = set(), []
+        for label, href in p.links:
+            full = urllib.parse.urljoin(r.geturl(), (href or "").strip())
+            full = urllib.parse.urldefrag(full)[0]
+            if urllib.parse.urlparse(full).scheme in ("http", "https") and full not in seen and full != r.geturl():
+                seen.add(full); links.append("%d. %s -> %s" % (len(links) + 1, label[:80] or "(sans texte)", full))
+            if len(links) >= MAX_LINKS: break
+        text = text[:MAX_WEB] + ("\n[... tronqué]" if len(text) > MAX_WEB else "")
+        out(True, text + ("\n\nLiens de la page :\n" + "\n".join(links) if links else ""))
+    out(True, text[:MAX_WEB] + ("\n[... tronqué]" if len(text) > MAX_WEB else ""))
+
+TOOLS = {"read_file": tool_read_file, "list_dir": tool_list_dir, "tree": tool_tree, "dir_sizes": tool_dir_sizes, "find_files": tool_find_files, "search_files": tool_search_files, "write_file": tool_write_file, "make_dir": tool_make_dir, "delete_path": tool_delete_path, "edit_file": tool_edit_file, "run_shell": tool_run_shell,
+         "web_search": tool_web_search, "web_fetch": tool_web_fetch}
+SKILLS = os.path.join(HOME, ".claude", "skills")
+
+def frontmatter_split(text):
+    m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+    return (m.group(1), m.group(2)) if m else ("", text)
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "run" and len(sys.argv) == 4:
+    try:
+        args = json.loads(sys.argv[3])
+        if not isinstance(args, dict):
+            raise ValueError
+    except ValueError:
+        out(False, "arguments illisibles")
+    fn = TOOLS.get(sys.argv[2])
+    if not fn:
+        out(False, "outil inconnu : " + sys.argv[2])
+    try:
+        fn(args)
+    except Exception as e:
+        out(False, "erreur : %s" % e)
+elif cmd == "skills":
+    rows = []
+    for n in sorted(os.listdir(SKILLS)) if os.path.isdir(SKILLS) else []:
+        f = os.path.join(SKILLS, n, "SKILL.md")
+        if os.path.isfile(f):
+            fm, _ = frontmatter_split(open(f, encoding="utf-8", errors="replace").read())
+            d = re.search(r"^description:\s*[|>]?-?\s*\n?\s*(.+)$", fm, re.M)
+            rows.append({"name": n, "desc": (d.group(1).strip() if d else "")[:140]})
+    print(json.dumps(rows, ensure_ascii=False))
+elif cmd == "skill" and len(sys.argv) == 3 and re.fullmatch(r"[A-Za-z0-9_.-]+", sys.argv[2]):
+    f = os.path.join(SKILLS, sys.argv[2], "SKILL.md")
+    if not os.path.isfile(f):
+        sys.exit(1)
+    print(frontmatter_split(open(f, encoding="utf-8", errors="replace").read())[1][:8000])
+else:
+    print(__doc__); sys.exit(2)
