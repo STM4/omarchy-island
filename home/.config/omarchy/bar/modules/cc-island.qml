@@ -234,7 +234,20 @@ Item {
     // Surface de taille fixe (marge pour le dépassement du ressort) : seule la pilule capte les clics
     implicitWidth: root.panelMax.width * root.uiScale + 2 * (root.flare + 48)
     implicitHeight: root.panelMax.height * root.uiScale + 48
-    mask: Region { item: body }
+    // Géométrie explicite : Region { item: body } ignore le scale de l'enveloppe et n'est pas recalculée quand il change
+    mask: Region {
+      x: zoom.width / 2 + (body.x - zoom.width / 2) * zoom.scale
+      width: body.width * zoom.scale
+      height: body.height * zoom.scale
+    }
+
+    // Pilule repliée survolée : tout (corps + ailettes) grossit de 10 % depuis le bord haut
+    Item {
+      id: zoom
+      anchors.fill: parent
+      scale: !root.open && hover.hovered ? 1.1 : 1
+      transformOrigin: Item.Top
+      Behavior on scale { NumberAnimation { duration: 250; easing.type: Easing.BezierSpline; easing.bezierCurve: m3.spring } }
 
     Flare { x: body.x - width; fill: body.color }
     Flare { x: body.x + body.width; fill: body.color; mirrored: true }
@@ -552,6 +565,7 @@ Item {
 
         Behavior on opacity { NumberAnimation { duration: root.open ? 300 : 100 } }
       }
+    }
     }
   }
 }
