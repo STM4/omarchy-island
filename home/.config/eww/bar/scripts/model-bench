@@ -1,0 +1,200 @@
+#!/usr/bin/python3 -I
+"""Benchmarks des modèles d'après les données libres d'Epoch AI (epoch.ai/benchmarks, CC BY 4.0).
+Usage : model-bench [--open] [--hf] [requête]  -> JSON [{name, eci, date, org, open, params (milliards|null), good: [domaine...],
+scores: [[bench, 0..1], ...]}] trié par ECI, ou {"error": "..."}. eci = Epoch Capabilities Index (agrégat de tous les
+benchmarks). params vient de la base « AI models » d'Epoch. good = domaines où le modèle se classe mieux que sa propre
+moyenne (rang centile par benchmark parmi tous les modèles évalués). Fichiers mis en cache un jour.
+--hf : pour chaque modèle ouvert, dépôt GGUF Hugging Face le plus téléchargé (installable par Ollama) -> hf: {repo, quant,
+gb (taille estimée), fit: gpu|mixte|non|inconnu} ou hf: null si aucun GGUF ; cache 7 j dans hf.json."""
+from concurrent.futures import ThreadPoolExecutor
+import glob, urllib.parse
+import csv, io, json, os, re, sys, time, urllib.request, zipfile
+
+URL = "https://epoch.ai/data/benchmark_data.zip"
+CACHE = os.path.expanduser("~/.cache/island-bench/benchmark_data.zip")
+MODELS_URL = "https://epoch.ai/data/all_ai_models.csv"
+MODELS = os.path.expanduser("~/.cache/island-bench/all_ai_models.csv")
+DOMAINS = {"Maths": ["OTIS Mock AIME", "FrontierMath", "MATH level 5", "ProofBench", "GSM8K"],
+           "Code": ["WeirdML", "Aider polyglot", "MirrorCode", "FrontierCode", "FrontierSWE", "Terminal Bench", "GSO-Bench",
+                    "Cybench", "PostTrainBench", "ExploitBench"],
+           "Sciences": ["GPQA diamond", "CritPt", "ARC AI2", "Surface Evolver"],
+           "Raisonnement": ["SimpleBench", "ARC-AGI", "Chess Puzzles", "Mystery Game", "BBH", "VPCT", "Winogrande", "HellaSwag", "PIQA"],
+           "Culture": ["MMLU", "SimpleQA", "TriviaQA", "OpenBookQA", "GeoBench"],
+           "Agents": ["APEX-Agents", "METR Time Horizons", "OSWorld", "The Agent Company", "Remote Labor", "Balrog", "SpireClimb",
+                      "DeepResearch", "GDPval"],
+           "Long contexte": ["Fiction.LiveBench", "CL-bench"]}
+domain_of = lambda b: next((d for d, ps in DOMAINS.items() if any(b.startswith(x) for x in ps)), None)
+# Benchmarks montrés en priorité (les plus couverts pour les modèles ouverts), libellés courts
+SHOWN = [("GPQA diamond", "GPQA"), ("OTIS Mock AIME 2024-2025", "AIME"), ("MMLU", "MMLU"), ("MATH level 5", "MATH"),
+         ("SimpleQA Verified", "SimpleQA"), ("SimpleBench", "SimpleBench"), ("WeirdML", "WeirdML"), ("ARC-AGI", "ARC-AGI")]
+
+args = sys.argv[1:]
+only_open = "--open" in args
+with_hf = "--hf" in args
+query = " ".join(a for a in args if a not in ("--open", "--hf", "--"))
+norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+tokens = [norm(t) for t in re.split(r"[\s:/]+", query) if norm(t) and norm(t) != "latest"]
+
+def fetch(url, path):
+    if not os.path.exists(path) or time.time() - os.path.getmtime(path) > 86400:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        data = urllib.request.urlopen(req, timeout=30).read()
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+
+try:
+    fetch(URL, CACHE)
+except Exception as e:
+    if not os.path.exists(CACHE):  # hors ligne : l'ancien cache sert encore
+        print(json.dumps({"error": "epoch.ai injoignable (%s)" % getattr(e, "reason", e)}))
+        sys.exit(0)
+params = {}
+try:  # tailles : facultatif, la liste s'affiche sans
+    fetch(MODELS_URL, MODELS)
+    for r in csv.DictReader(open(MODELS, encoding="utf-8")):
+        if r["Parameters"]:
+            params[r["Model"]] = round(float(r["Parameters"]) / 1e9, 1)
+except Exception:
+    pass
+
+try:
+    z = zipfile.ZipFile(CACHE)
+    read = lambda n: csv.DictReader(io.TextIOWrapper(z.open("epoch_capabilities_index/" + n), "utf-8"))
+    perf = {}
+    for r in read("processed_data_for_eci.csv"):
+        perf.setdefault(r["Model"], {})[r["benchmark"]] = float(r["performance"])
+    # rang centile de chaque modèle sur chaque benchmark (0 = dernier, 1 = premier)
+    by_bench = {}
+    for m, bs in perf.items():
+        for b, v in bs.items():
+            by_bench.setdefault(b, []).append(v)
+    for vs in by_bench.values():
+        vs.sort()
+    pct = lambda b, v: (sum(1 for x in by_bench[b] if x < v) + 0.5 * (sum(1 for x in by_bench[b] if x == v) - 1)) / max(1, len(by_bench[b]) - 1)
+
+    def strengths(p):
+        dom = {}
+        for b, v in p.items():
+            d = domain_of(b)
+            if d and len(by_bench[b]) > 5:
+                dom.setdefault(d, []).append(pct(b, v))
+        avg = {d: sum(v) / len(v) for d, v in dom.items()}
+        if len(avg) < 2:
+            return list(avg)
+        mean = sum(avg.values()) / len(avg)
+        best = sorted((d for d in avg if avg[d] >= mean), key=lambda d: -avg[d])
+        return best[:2]
+    out = []
+    for r in read("eci_scores.csv"):
+        name, is_open = r["Display name"] or r["Model"], r["Accessibility group"] == "Open weights"
+        if (only_open and not is_open) or not all(t in norm(name) for t in tokens):
+            continue
+        p = perf.get(r["Model"], {})
+        out.append({"name": name, "eci": float(r["eci"]), "date": r["date"][:7], "org": r["Organization"], "open": is_open,
+                    "params": params.get(r["Model"]), "good": strengths(p), "scores": [[lbl, round(p[b], 3)] for b, lbl in SHOWN if b in p]})
+except Exception as e:
+    print(json.dumps({"error": "Données Epoch illisibles (%s)" % e}))
+    sys.exit(0)
+out.sort(key=lambda m: -m["eci"])
+out = out[:150]
+
+# ── Hugging Face : GGUF d'un seul tenant à la racine (seuls ceux qu'Ollama sait tirer), comme ollama-search --source hf
+QUANT = re.compile(r"[-_.]((?:UD-)?I?Q\d\w*|BF16|F16|F32)\.gguf$", re.I)
+# bits par poids approximatifs ; ordre = préférence (meilleur compromis qualité/taille d'abord)
+BITS = [("Q4_K_M", 4.85), ("Q4_K_S", 4.6), ("IQ4_XS", 4.3), ("Q4_0", 4.55), ("IQ4_NL", 4.5), ("Q5_K_M", 5.7), ("Q6_K", 6.6),
+        ("Q8_0", 8.5), ("Q3_K_M", 3.9), ("Q3_K_L", 4.3), ("IQ3_M", 3.7), ("Q3_K_S", 3.5), ("IQ3_XS", 3.3), ("Q2_K", 3.0),
+        ("IQ2_M", 2.7), ("IQ2_XS", 2.4), ("IQ1_M", 1.75)]
+HFCACHE = os.path.expanduser("~/.cache/island-bench/hf.json")
+hnorm = lambda s: re.sub(r"[^a-z0-9.]", "", s.lower())
+
+def hf_terms(name):
+    n = re.sub(r"\((?:[A-Z][a-z]{2} )?\d{4}\)|\b\d{4}\b|[()]", " ", name)  # « (Jul 2025) », suffixes de version « 1017 »
+    return [t for t in re.split(r"[\s_/-]+", n) if t]
+
+VARIANTS = {"distill", "mini", "small", "tiny", "draft", "image", "vl", "vision", "coder", "math", "guard", "embed", "embedding", "reward", "medium",
+            "flash", "air", "lite", "abliterated", "uncensored", "heretic", "medical", "cybersecurity", "pruned", "fusion",
+            "compressed", "diarization", "experimental", "merge", "rp", "roleplay", "nsfw", "finetuned", "fine", "tuned"}
+
+def hf_ok(repo, q, params):
+    # le nom du dépôt commence par le nom du modèle (préfixe d'éditeur toléré) et ne continue pas sur une autre version
+    name = repo.split("/")[-1]
+    r, nq = hnorm(name), hnorm(q)
+    i = r.find(nq)
+    if not (0 <= i <= 6) or r[i + len(nq):i + len(nq) + 1].isdigit() or r[i + len(nq):i + len(nq) + 2] in (".1", ".2", ".3", ".5"):
+        return False
+    words = {w for w in re.split(r"[^a-z0-9]+", name.lower()) if w}
+    if (words & VARIANTS) - {w.lower() for w in re.split(r"[^A-Za-z0-9]+", q)}:  # variante absente du nom Epoch
+        return False
+    sizes = [float(x) for x in re.findall(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)b(?![a-z0-9])", name.lower())]
+    return not (params and sizes and all(abs(x - params) > 0.25 * params for x in sizes))  # autre taille du même modèle
+
+def hf_lookup(name, params):
+    t = hf_terms(name)
+    hdr = {"User-Agent": "Mozilla/5.0"}
+    tok = os.path.expanduser("~/.cache/huggingface/token")
+    if os.path.exists(tok):  # connexion facultative (hf auth login) : limites de requêtes plus larges
+        hdr["Authorization"] = "Bearer " + open(tok).read().strip()
+    # nom complet, puis sans le dernier mot s'il n'a pas de chiffre (« Thinking », « Instruct »)
+    for k in [len(t)] + ([len(t) - 1] if len(t) > 2 and not re.search(r"\d", t[-1]) else []):
+        q = "-".join(t[:k])
+        u = "https://huggingface.co/api/models?" + urllib.parse.urlencode({"search": q, "filter": "gguf", "limit": "40", "full": "true", "sort": "downloads"})
+        for m in json.load(urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=15)):
+            if not hf_ok(m["id"], q, params):
+                continue
+            qs = {g.group(1).upper() for s in m.get("siblings", []) for f in [s["rfilename"]]
+                  if "/" not in f and "mmproj" not in f.lower() and not re.search(r"-\d{5}-of-\d{5}", f) for g in [QUANT.search(f)] if g}
+            if qs:
+                return {"repo": m["id"], "quants": sorted(qs)}
+    return None
+
+def mem_gb():
+    vram = max([int(open(f).read()) for f in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")] or [0]) / 2**30
+    ram = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal")) / 2**20
+    return vram, ram
+
+def fit(params, quants, vram, ram):
+    if not params:
+        return {"quant": next((q for q, _ in BITS if q in quants), quants[0]), "gb": None, "fit": "inconnu"}
+    opts = [(q, params * b / 8) for q, b in BITS if q in quants and b >= 3.4]  # en dessous de Q3, qualité trop dégradée
+    for limit, tag in ((vram - 1.5, "gpu"), (vram + ram * 0.6 - 2, "mixte")):  # marge : contexte + bureau
+        ok = [o for o in opts if o[1] <= limit]
+        if ok:
+            return {"quant": ok[0][0], "gb": round(ok[0][1], 1), "fit": tag}
+    if not opts:
+        return {"quant": quants[0], "gb": None, "fit": "non"}
+    small = min(opts, key=lambda o: o[1])
+    return {"quant": small[0], "gb": round(small[1], 1), "fit": "non"}
+
+if with_hf:
+    try:
+        cache = json.load(open(HFCACHE))
+    except Exception:
+        cache = {}
+    todo = [(m["name"], m["params"]) for m in out if m["open"] and (m["name"] not in cache or time.time() - cache[m["name"]]["t"] > 7 * 86400)]
+    def safe(np):
+        n = np[0]
+        try:
+            return n, hf_lookup(*np), True
+        except Exception:
+            return n, None, False  # réseau : pas mis en cache, on réessaiera
+    with ThreadPoolExecutor(8) as ex:
+        for n, r, ok in ex.map(safe, todo):
+            if ok:
+                cache[n] = {"t": time.time(), "r": r}
+    try:
+        with open(HFCACHE + ".tmp", "w") as f:
+            json.dump(cache, f)
+        os.replace(HFCACHE + ".tmp", HFCACHE)
+    except Exception:
+        pass
+    vram, ram = mem_gb()
+    for m in out:
+        r = cache.get(m["name"], {}).get("r") if m["open"] else None
+        if r:
+            p = m["params"] or next((float(x) for x in re.findall(r"(\d+(?:\.\d+)?)[bB]\b", r["repo"])), None)
+            m["hf"] = dict(repo=r["repo"], **fit(p, r["quants"], vram, ram))
+        else:
+            m["hf"] = None
+print(json.dumps(out, ensure_ascii=False))

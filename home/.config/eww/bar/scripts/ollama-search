@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Recherche dans la bibliothèque Ollama (pas d'API JSON : lit la page ollama.com/search).
-Usage : ollama-search [--cap tools,thinking,vision,embedding] [--where local|cloud] [--size Go|over64]
+Avec --source hf : modèles GGUF de huggingface.co (API JSON), installables par Ollama sous hf.co/<dépôt>:<quant>.
+Usage : ollama-search [--source ollama|hf] [--cap tools,thinking,vision,embedding] [--where local|cloud] [--size Go|over64]
                       [--sort popular|newest|name|context] [requête]   (vide = les plus populaires). Sort un JSON :
 [{name, desc, pulls, caps: [...], sizes: ["7b", ...]}] ou {"error": "..."}.
 shortcut: dépend du HTML de ollama.com, à revoir si le site change de balisage."""
@@ -11,8 +12,38 @@ ap.add_argument("--cap", default="")
 ap.add_argument("--where", default="", choices=["", "local", "cloud"])
 ap.add_argument("--size", default="", choices=["", "8", "16", "32", "64", "over64"])
 ap.add_argument("--sort", default="popular", choices=["popular", "newest", "name", "context"])
+ap.add_argument("--source", default="ollama", choices=["ollama", "hf"])
 ap.add_argument("query", nargs="*")
 a = ap.parse_args()
+
+def short(n):
+    return next(("%.1f%s" % (n / d, u)).replace(".0", "") for d, u in ((1e9, "B"), (1e6, "M"), (1e3, "K"), (1, "")) if n >= d or d == 1)
+
+# Quant d'un fichier GGUF d'un seul tenant à la racine (Ollama ne tire ni les .gguf découpés ni les sous-dossiers)
+QUANT = re.compile(r"[-_.]((?:UD-)?I?Q\d\w*|BF16|F16|F32)\.gguf$", re.I)
+if a.source == "hf":
+    params = {"search": " ".join(a.query).strip(), "filter": "gguf", "limit": "30", "full": "true",
+              "sort": "createdAt" if a.sort == "newest" else "downloads"}
+    try:
+        req = urllib.request.Request("https://huggingface.co/api/models?" + urllib.parse.urlencode(params), headers={"User-Agent": "Mozilla/5.0"})
+        models = json.load(urllib.request.urlopen(req, timeout=10))
+    except Exception as e:
+        print(json.dumps({"error": "huggingface.co injoignable (%s)" % getattr(e, "reason", e)}))
+        sys.exit(0)
+    out = []
+    for m in models:
+        files = [s["rfilename"] for s in m.get("siblings", [])]
+        quants = sorted({q.group(1).upper() for f in files if "/" not in f and "mmproj" not in f.lower()
+                         and not re.search(r"-\d{5}-of-\d{5}", f) for q in [QUANT.search(f)] if q})
+        if not quants:
+            continue
+        base = next((t.split(":", 2)[2] for t in m.get("tags", []) if t.startswith("base_model:quantized:")), "")
+        caps = ["vision"] if m.get("pipeline_tag") == "image-text-to-text" or any("mmproj" in f.lower() for f in files) else []
+        out.append({"name": "hf.co/" + m["id"], "desc": ("GGUF de " + base) if base else "", "pulls": short(m.get("downloads", 0)),
+                    "caps": caps, "sizes": quants})
+    print(json.dumps(out, ensure_ascii=False))
+    sys.exit(0)
+
 caps = [c for c in a.cap.split(",") if c in ("tools", "thinking", "vision", "embedding")]
 params = [("q", " ".join(a.query).strip())] + [("c", c) for c in caps + ([a.where] if a.where else [])]
 params += [("s", a.size)] if a.size else []

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# Webcam de l'îlot (onglet Média, page Cam ; l'aperçu est en QML, Qt Multimedia). Réglages V4L2 via v4l2-ctl :
+#   webcam              → {"dev": "/dev/video0", "name": "Logitech BRIO", "ctrls": [{id, label, type: int|bool, min, max,
+#                           step, value, def, inactive}]}   (réglages connus seulement, dans l'ordre de CTRLS)
+#   webcam set <id> <v> → règle un contrôle (bool : 1 / 0)
+#   webcam reset        → remet tous les réglages connus à leur valeur par défaut
+# Caméra = premier /dev/video* qui sort de la couleur (MJPG/YUYV) : la BRIO a aussi un nœud infrarouge (GREY).
+import json, re, subprocess, sys, glob
+
+# id v4l2, libellé, et pour un menu traité comme interrupteur : (valeur « on », valeur « off »)
+CTRLS = [
+    ("zoom_absolute", "Zoom", None),
+    ("pan_absolute", "Cadrage horizontal", None),
+    ("tilt_absolute", "Cadrage vertical", None),
+    ("brightness", "Luminosité", None),
+    ("contrast", "Contraste", None),
+    ("saturation", "Saturation", None),
+    ("sharpness", "Netteté", None),
+    ("gain", "Gain", None),
+    ("focus_automatic_continuous", "Autofocus", None),
+    ("focus_absolute", "Mise au point", None),
+    ("white_balance_automatic", "Balance auto", None),
+    ("white_balance_temperature", "Température", None),
+    ("auto_exposure", "Expo auto", (3, 1)),   # 3 = priorité ouverture (auto), 1 = manuelle
+    ("exposure_time_absolute", "Exposition", None),
+    ("backlight_compensation", "Contre-jour", None),
+]
+MENUS = {c[0]: c[2] for c in CTRLS if c[2]}
+LINE = re.compile(r"^\s*(\w+) 0x[0-9a-f]+ \((\w+)\)\s*:(.*)$")
+
+
+def v4l(*args):
+    return subprocess.run(["v4l2-ctl", *args], capture_output=True, text=True).stdout
+
+
+def device():
+    for d in sorted(glob.glob("/dev/video*"), key=lambda p: int(re.sub(r"\D", "", p) or 0)):
+        if re.search(r"'(MJPG|YUYV)'", v4l("-d", d, "--list-formats")):
+            return d
+    return ""
+
+
+def controls(dev):
+    found = {}
+    for line in v4l("-d", dev, "-l").splitlines():
+        m = LINE.match(line)
+        if not m:
+            continue
+        name, kind, rest = m.groups()
+        f = dict(re.findall(r"(\w+)=(-?\d+)", rest))
+        c = {"id": name, "min": int(f.get("min", 0)), "max": int(f.get("max", 1)), "step": int(f.get("step", 1)),
+             "value": int(f.get("value", 0)), "def": int(f.get("default", 0)), "inactive": "inactive" in rest}
+        if kind == "bool" or (kind == "int" and c["max"] - c["min"] == 1):
+            c["type"] = "bool"
+        elif name in MENUS:
+            c.update(type="bool", value=int(c["value"] == MENUS[name][0]), **{"def": int(c["def"] == MENUS[name][0])})
+        elif kind == "int":
+            c["type"] = "int"
+        else:
+            continue
+        found[name] = c
+    return [dict(found[i], label=label) for i, label, _ in CTRLS if i in found]
+
+
+def set_ctrl(dev, name, value):
+    if name in MENUS:
+        value = MENUS[name][0] if value else MENUS[name][1]
+    v4l("-d", dev, "-c", f"{name}={value}")
+
+
+dev = device()
+cmd = sys.argv[1:] or [""]
+if cmd[0] == "set" and len(cmd) == 3 and dev:
+    if cmd[1] not in {c[0] for c in CTRLS} or not re.fullmatch(r"-?\d+", cmd[2]):
+        sys.exit("réglage inconnu")
+    set_ctrl(dev, cmd[1], int(cmd[2]))
+elif cmd[0] == "reset" and dev:
+    # Interrupteurs « auto » d'abord : les réglages manuels qu'ils pilotent redeviennent inactifs
+    ctrls = controls(dev)
+    for c in sorted(ctrls, key=lambda c: c["type"] != "bool"):
+        if c["value"] != c["def"]:
+            set_ctrl(dev, c["id"], c["def"])
+else:
+    name = v4l("-d", dev, "--info") if dev else ""
+    m = re.search(r"Card type\s*:\s*(.+)", name)
+    print(json.dumps({"dev": dev, "name": m.group(1).strip() if m else "", "ctrls": controls(dev) if dev else []}))

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Effects
+import QtMultimedia as QMM
 import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
@@ -132,6 +133,7 @@ Item {
     picking = false
     folderOpen = ""
     detail = ""
+    msMenu = ""
     pageState.setText(String(page))
     if (page === 1 && island.open) run(CC.scripts + "network scan", false)
     if (page === 4) checks.refresh()
@@ -156,6 +158,14 @@ Item {
   readonly property var appStreams: Pipewire.nodes.values.filter(n => n.audio && n.isStream && n.properties["media.class"] === "Stream/Output/Audio")
   PwNodePeakMonitor { id: sinkPeak; node: Pipewire.defaultAudioSink; enabled: panel.mediaShown }
   PwNodePeakMonitor { id: sourcePeak; node: Pipewire.defaultAudioSource; enabled: panel.mediaShown }
+  // Webcam (page Cam de la colonne audio) : allumée seulement page affichée ; réglages V4L2 de scripts/webcam
+  readonly property bool camShown: mediaShown && audioPager.currentIndex === 3
+  Feed { id: webcam; command: CC.scripts + "webcam"; interval: 1000; active: panel.camShown; value: ({ dev: "", name: "", ctrls: [] }) }
+  QMM.MediaDevices { id: mediaDevices }
+  // Aperçu agrandi à tout l'îlot (clic sur l'aperçu) ; camFrom = cadre de l'aperçu, d'où part l'animation
+  property bool camBig: false
+  property rect camFrom
+  onCamShownChanged: if (!camShown) camBig = false
   // Crête linéaire -> 0..1 sur 60 dB, plus proche de ce qu'on entend
   function level(peak) { return peak > 0 ? Math.max(0, 1 + Math.log(peak) / Math.LN10 / 3) : 0 }
   // « … Digital Stereo (HDMI 2) [Odyssey G95C] » -> « Odyssey G95C (HDMI 2) »
@@ -221,8 +231,8 @@ Item {
   Feed { id: disks; command: CC.scripts + "disks"; active: panel.island.open && panel.page === 2; value: [] }
   // Applications favorites et jeux de l'onglet Apps (scripts/apps)
   Feed { id: apps; command: CC.scripts + "apps"; interval: 60000; active: panel.island.open && panel.page === 3; value: ({ apps: [] }) }
-  // Bibliothèque Steam de l'onglet Apps (scripts/steam) ; 5 s pour suivre une installation lancée depuis l'îlot
-  Feed { id: steamLib; command: CC.scripts + "steam"; interval: 5000; active: panel.island.open && panel.page === 3; value: ({ source: "local", error: "", games: [] }) }
+  // Bibliothèque Steam de l'onglet Apps et du menu Jeu de la frame gen (scripts/steam) ; 5 s pour suivre une installation lancée depuis l'îlot
+  Feed { id: steamLib; command: CC.scripts + "steam"; interval: 5000; active: panel.island.open && (panel.page === 3 || panel.page === 2); value: ({ source: "local", error: "", games: [] }) }
 
   // Onglet Outils. Diagnostic (scripts/debug status), relevé seulement onglet affiché
   Feed {
@@ -380,15 +390,70 @@ Item {
   property string msWhere: ""
   property string msSize: ""
   property string msSort: "popular"
+  // Source : bibliothèque ollama.com ou dépôts GGUF de huggingface.co (installés par Ollama sous hf.co/<dépôt>:<quant>)
+  property string msSource: "ollama"
   // Un filtre changé pendant une recherche relance la suivante avec les réglages à jour
   property string msAgain: ""
   property bool msAgainSet: false
   function searchModels(q) {
     if (msBusy) { msAgain = q; msAgainSet = true; return }
     msError = ""
-    msProc.command = [Quickshell.env("HOME") + "/.config/eww/bar/scripts/ollama-search", "--cap", msCaps.join(","), "--where", msWhere,
+    msProc.command = [Quickshell.env("HOME") + "/.config/eww/bar/scripts/ollama-search", "--source", msSource, "--cap", msCaps.join(","), "--where", msWhere,
                       "--size", msSize, "--sort", msSort, "--", q.trim()]
     msProc.running = true
+  }
+  // Benchmark : classement Epoch AI (scripts/model-bench) à la place des résultats de recherche
+  property bool msBench: false
+  property bool benchOpen: true
+  property var benchResults: []
+  property string benchError: ""
+  readonly property real benchMax: benchResults.reduce((m, b) => Math.max(m, b.eci), 0)
+  // Filtre local par taille (milliards de paramètres, [min, max[) ; benchFit = seulement ce qui tourne sur ce PC (Hugging Face)
+  readonly property var benchSizes: [["Toutes", 0, 1e9], ["< 4 B", 0, 4], ["4–16 B", 4, 16], ["16–40 B", 16, 40], ["40–150 B", 40, 150], ["> 150 B", 150, 1e9]]
+  property int benchSize: 0
+  property bool benchFit: false
+  property bool benchHfDone: false
+  readonly property var benchShown: benchResults.filter(m => {
+    var r = benchSizes[benchSize]
+    if (benchSize > 0 && (m.params == null || m.params < r[1] || m.params >= r[2])) return false
+    return !benchFit || (m.hf && (m.hf.fit === "gpu" || m.hf.fit === "mixte"))
+  })
+  function fmtParams(b) { return b >= 1000 ? (b / 1000).toFixed(b >= 10000 ? 0 : 1).replace(".0", "") + " T" : (b >= 10 ? b.toFixed(0) : String(b)) + " B" }
+  Process {
+    id: benchProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var o = JSON.parse(text)
+          if (Array.isArray(o)) { panel.benchResults = o; panel.benchError = ""; panel.benchHfDone = o.some(m => m.hf !== undefined) }
+          else panel.benchError = o.error || "Réponse illisible"
+        } catch (e) { panel.benchError = "Benchmark indisponible (script model-bench)" }
+      }
+    }
+    // 1er passage sans Hugging Face (liste immédiate), puis 2e avec --hf (compatibilité, dépôt GGUF)
+    onExited: if (!panel.benchHfDone && panel.benchError === "") panel.runBench(true)
+  }
+  // Nom Epoch (« Qwen3.5-9B ») ↔ modèle Ollama installé (« qwen3.5:9b ») : chaque morceau du nom Ollama se retrouve dans le nom Epoch
+  // shortcut: correspondance approximative (hf.co/… et suffixes -coder rarement reconnus), à remplacer par une table si besoin
+  function benchInstalled(name) {
+    var n = name.toLowerCase().replace(/[^a-z0-9]/g, "")
+    return modelList.some(m => {
+      var t = m.name.replace(/:latest$/, "").split(/[:\/]/).map(x => x.toLowerCase().replace(/[^a-z0-9]/g, "")).filter(x => x)
+      return t.length > 0 && t.every(x => n.indexOf(x) >= 0)
+    })
+  }
+  function searchBench(q) {
+    if (benchProc.running) return
+    benchError = ""
+    benchHfDone = false
+    benchQuery = q.trim()
+    runBench(false)
+  }
+  property string benchQuery: ""
+  function runBench(hf) {
+    if (hf) benchHfDone = true  // pas de boucle si le 2e passage échoue
+    benchProc.command = [Quickshell.env("HOME") + "/.config/eww/bar/scripts/model-bench"].concat(benchOpen ? ["--open"] : []).concat(hf ? ["--hf"] : []).concat(["--", benchQuery])
+    benchProc.running = true
   }
   function toggleCap(c) {
     msCaps = msCaps.indexOf(c) >= 0 ? msCaps.filter(x => x !== c) : msCaps.concat([c])
@@ -979,6 +1044,26 @@ Item {
   // Suppression d'un modèle (ollama rm) : deux clics, le premier arme le bouton
   property string rmArmed: ""
   Process { id: rmProc; onExited: models.refresh() }
+  // Synchro : importe les GGUF du cache Hugging Face dans Ollama puis rafraîchit OpenClaw (scripts/models-sync)
+  property string syncStatus: ""
+  Process {
+    id: syncProc
+    command: [Quickshell.env("HOME") + "/.config/eww/bar/scripts/models-sync"]
+    onExited: function(code) { if (code !== 0) panel.syncStatus = "⚠ Synchro impossible"; models.refresh() }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var o = JSON.parse(text), s = []
+          if (o.imported.length) s.push("✓ " + o.imported.join(", "))
+          if (o.failed.length) s.push("⚠ échec : " + o.failed.join(", "))
+          if (o.openclaw === null) s.push("⚠ OpenClaw injoignable")
+          var t = s.length ? s.join(" · ") : "✓ À jour"
+          panel.syncStatus = t.length > 40 ? t.slice(0, 39) + "…" : t
+        } catch (e) { panel.syncStatus = "⚠ Synchro impossible" }
+      }
+    }
+  }
+  function syncModels() { if (!syncProc.running) { syncStatus = ""; syncProc.running = true } }
   function removeModel(name) {
     if (rmArmed !== name) { rmArmed = name; return }
     rmArmed = ""
@@ -1220,6 +1305,8 @@ Item {
     property var options: []
     property var selected: []
     property bool multi: false
+    property bool up: false        // s'ouvre vers le haut (menu en bas de carte)
+    property real maxHeight: 0     // 0 = toute la liste ; sinon la liste défile
     signal picked(string value)
     readonly property bool open: panel.msMenu === key
     readonly property string shown: {
@@ -1249,18 +1336,26 @@ Item {
 
     Rectangle {
       visible: dd.open
-      y: dd.height + 4
+      y: dd.up ? -height - 4 : dd.height + 4
       width: Math.max(dd.width, 170)
-      height: ddCol.height + 12
+      height: (dd.maxHeight > 0 ? Math.min(ddCol.height, dd.maxHeight) : ddCol.height) + 12
       radius: 16
       color: m3.surfaceHighest
       border.width: 1
       border.color: m3.outlineVariant
-      Column {
-        id: ddCol
+      Flickable {
+        id: ddFlick
         x: 6
         y: 6
         width: parent.width - 12
+        height: parent.height - 12
+        clip: true
+        contentHeight: ddCol.height
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+      Column {
+        id: ddCol
+        width: ddFlick.width
         Repeater {
           model: dd.options
           Rectangle {
@@ -1272,7 +1367,7 @@ Item {
             radius: 12
             color: rowMouse.containsMouse ? m3.surfaceHigh : "transparent"
             PIcon { x: 10; anchors.verticalCenter: parent.verticalCenter; text: ddRow.on ? "\u{F012C}" : ""; font.pixelSize: 15; color: m3.primary }
-            PText { x: 34; anchors.verticalCenter: parent.verticalCenter; text: ddRow.modelData[1]; font.pixelSize: 12; font.weight: ddRow.on ? Font.DemiBold : Font.Normal }
+            PText { x: 34; width: parent.width - 44; anchors.verticalCenter: parent.verticalCenter; text: ddRow.modelData[1]; font.pixelSize: 12; font.weight: ddRow.on ? Font.DemiBold : Font.Normal; elide: Text.ElideRight }
             MouseArea {
               id: rowMouse
               anchors.fill: parent
@@ -1282,6 +1377,7 @@ Item {
             }
           }
         }
+      }
       }
     }
   }
@@ -2951,7 +3047,7 @@ Item {
     MusicCard {
       x: 16
       y: 60
-      width: 748
+      width: 708
       height: 256
       live: panel.island.open && panel.page === 1
       onRun: function(command) { panel.run(command, false) }
@@ -2963,139 +3059,353 @@ Item {
       }
     }
 
-    // Audio (PipeWire) : colonne de droite sur toute la hauteur ; en bas, le volume de chaque appli qui joue
+    // Audio (PipeWire) : colonne de droite sur toute la hauteur ; rail à gauche (Sortie, Entrée, Applications),
+    // une section par page, la molette passe d'une page à l'autre (aimantée)
     Card {
-      x: 16 + 748 + 10
+      x: 16 + 708 + 10
       y: 60
-      width: 260
+      width: 300
       height: parent.height - y - 16
 
       Column {
-        id: audioSections
-        x: 14
+        id: audioRail
+        x: 10
         y: 12
-        width: parent.width - 28
-        spacing: 16
-
-        AudioSection {
-          title: "Sortie"
-          icon: "\u{F057E}"
-          mutedIcon: "\u{F0581}"
-          kind: "output"
-          node: Pipewire.defaultAudioSink
-          items: panel.audioDevices.filter(n => n.isSink)
-          level: panel.level(sinkPeak.peak)
-        }
-        AudioSection {
-          title: "Entrée"
-          icon: "\u{F036C}"
-          mutedIcon: "\u{F036D}"
-          kind: "input"
-          node: Pipewire.defaultAudioSource
-          items: panel.audioDevices.filter(n => !n.isSink)
-          level: panel.level(sourcePeak.peak)
-          users: panel.island.micUsers
-        }
-      }
-
-      // Mixeur : une ligne par flux de lecture (icône = couper / rétablir, curseur = volume du flux)
-      Item {
-        x: 14
-        y: audioSections.y + audioSections.height + 18
-        width: parent.width - 28
-        height: parent.height - y - 12
-
-        Row {
-          id: mixerTitle
-          spacing: 8
-          PIcon { text: "\u{F066A}"; font.pixelSize: 17; color: m3.primary }
-          PText { anchors.verticalCenter: parent.verticalCenter; text: "Applications"; font.pixelSize: 15; font.weight: Font.DemiBold }
-        }
-
-        PList {
-          id: mixer
-          y: mixerTitle.height + 8
-          width: parent.width
-          height: parent.height - y
-          spacing: 4
-          model: panel.appStreams
-
-          add: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 250 } }
-          displaced: Transition { NumberAnimation { property: "y"; duration: 250; easing.type: Easing.OutCubic } }
-
-          delegate: Item {
-            id: streamRow
-            required property var modelData
-            readonly property var audio: modelData.audio
-            readonly property bool muted: !!(audio && audio.muted)
-            width: ListView.view.width
-            height: 42
-
-            Rectangle {
-              id: streamIcon
-              width: 30
-              height: 30
-              radius: 10
-              anchors.verticalCenter: parent.verticalCenter
-              color: streamMouse.containsMouse ? m3.surfaceHighest : m3.surfaceHigh
-              Behavior on color { ColorAnimation { duration: 150 } }
-
-              IconImage {
-                id: streamImg
-                anchors.centerIn: parent
-                implicitSize: 18
-                source: panel.streamIcon(streamRow.modelData)
-                opacity: streamRow.muted ? 0.35 : 1
-                visible: status === Image.Ready
-              }
-              PIcon { anchors.centerIn: parent; visible: !streamImg.visible; text: "\u{F075A}"; font.pixelSize: 15; color: m3.inkVariant }
-              // Coupé : barre rouge en travers
-              PIcon { anchors.centerIn: parent; visible: streamRow.muted; text: "\u{F0581}"; font.pixelSize: 15; color: m3.error }
-              MouseArea {
-                id: streamMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: if (streamRow.audio) streamRow.audio.muted = !streamRow.muted
-              }
-            }
-            PText {
-              x: 40
-              y: 3
-              width: parent.width - x - volText.width - 6
-              text: streamRow.modelData.properties["application.name"] || streamRow.modelData.name
-              font.pixelSize: 12
-              elide: Text.ElideRight
-              color: streamRow.muted ? m3.outline : m3.ink
-            }
-            PText {
-              id: volText
-              anchors.right: parent.right
-              y: 3
-              text: streamRow.muted ? "muet" : Math.round((streamRow.audio ? streamRow.audio.volume : 0) * 100) + " %"
-              font.pixelSize: 11
-              font.features: { "tnum": 1 }
-              color: m3.inkVariant
-            }
-            Slider {
-              x: 40
-              y: 22
-              width: parent.width - x
-              from: 0
-              to: 100
-              live: true
-              value: Math.round((streamRow.audio ? streamRow.audio.volume : 0) * 100)
-              onMoved: function(v) { if (streamRow.audio) streamRow.audio.volume = v / 100 }
-            }
+        spacing: 8
+        Repeater {
+          model: ["\u{F057E}", "\u{F036C}", "\u{F066A}", "\u{F05A0}"]
+          IconButton {
+            required property string modelData
+            required property int index
+            icon: modelData
+            active: audioPager.currentIndex === index
+            onClicked: audioPager.currentIndex = index
           }
         }
+      }
+      Rectangle { x: audioRail.x + 34 + 7; y: 14; width: 1; height: parent.height - 28; color: m3.outlineVariant; opacity: 0.6 }
 
-        PText {
-          anchors.centerIn: mixer
-          visible: mixer.count === 0
-          text: "Aucune appli ne joue de son"
-          font.pixelSize: 12
-          color: m3.outline
+      Item {
+        id: audioPager
+        property int currentIndex: 0
+        readonly property int count: 4
+        x: audioRail.x + 34 + 15
+        y: 12
+        width: parent.width - x - 14
+        height: parent.height - 24
+        clip: true
+        // Molette : la page qui déborde (`flick` : mixeur, réglages caméra) défile d'abord, puis un cran = une page ;
+        // Ctrl = changer d'onglet
+        MouseArea {
+          anchors.fill: parent
+          z: 10
+          acceptedButtons: Qt.NoButton
+          property real acc: 0   // cumul (pavé tactile : petits pas) ; 120 = un cran de molette
+          onWheel: function(e) {
+            if (e.modifiers & Qt.ControlModifier) { e.accepted = false; return }
+            var d = e.angleDelta.y !== 0 ? e.angleDelta.y : e.angleDelta.x
+            var f = audioPages.children[audioPager.currentIndex].flick, end = f ? f.originY + f.contentHeight - f.height : 0
+            if (f && (d < 0 ? f.contentY < end - 1 : f.contentY > f.originY + 1)) {
+              f.contentY = Math.max(f.originY, Math.min(end, f.contentY - d))
+              acc = 0
+              return
+            }
+            acc += d
+            if (Math.abs(acc) < 120) return
+            audioPager.currentIndex = Math.max(0, Math.min(audioPager.count - 1, audioPager.currentIndex + (acc < 0 ? 1 : -1)))
+            acc = 0
+          }
+        }
+        Column {
+          id: audioPages
+          y: -audioPager.currentIndex * audioPager.height
+          Behavior on y { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
+          Item {
+            width: audioPager.width
+            height: audioPager.height
+            AudioSection {
+              title: "Sortie"
+              icon: "\u{F057E}"
+              mutedIcon: "\u{F0581}"
+              kind: "output"
+              node: Pipewire.defaultAudioSink
+              items: panel.audioDevices.filter(n => n.isSink)
+              level: panel.level(sinkPeak.peak)
+            }
+          }
+          Item {
+            width: audioPager.width
+            height: audioPager.height
+            AudioSection {
+              title: "Entrée"
+              icon: "\u{F036C}"
+              mutedIcon: "\u{F036D}"
+              kind: "input"
+              node: Pipewire.defaultAudioSource
+              items: panel.audioDevices.filter(n => !n.isSink)
+              level: panel.level(sourcePeak.peak)
+              users: panel.island.micUsers
+            }
+          }
+
+          // Mixeur : une ligne par flux de lecture (icône = couper / rétablir, curseur = volume du flux)
+          Item {
+            width: audioPager.width
+            height: audioPager.height
+            property var flick: mixer
+
+            Row {
+              id: mixerTitle
+              spacing: 8
+              PIcon { text: "\u{F066A}"; font.pixelSize: 17; color: m3.primary }
+              PText { anchors.verticalCenter: parent.verticalCenter; text: "Applications"; font.pixelSize: 15; font.weight: Font.DemiBold }
+            }
+
+            PList {
+              id: mixer
+              y: mixerTitle.height + 8
+              width: parent.width
+              height: parent.height - y
+              spacing: 4
+              model: panel.appStreams
+
+              add: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 250 } }
+              displaced: Transition { NumberAnimation { property: "y"; duration: 250; easing.type: Easing.OutCubic } }
+
+              delegate: Item {
+                id: streamRow
+                required property var modelData
+                readonly property var audio: modelData.audio
+                readonly property bool muted: !!(audio && audio.muted)
+                width: ListView.view.width
+                height: 42
+
+                Rectangle {
+                  id: streamIcon
+                  width: 30
+                  height: 30
+                  radius: 10
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: streamMouse.containsMouse ? m3.surfaceHighest : m3.surfaceHigh
+                  Behavior on color { ColorAnimation { duration: 150 } }
+
+                  IconImage {
+                    id: streamImg
+                    anchors.centerIn: parent
+                    implicitSize: 18
+                    source: panel.streamIcon(streamRow.modelData)
+                    opacity: streamRow.muted ? 0.35 : 1
+                    visible: status === Image.Ready
+                  }
+                  PIcon { anchors.centerIn: parent; visible: !streamImg.visible; text: "\u{F075A}"; font.pixelSize: 15; color: m3.inkVariant }
+                  // Coupé : barre rouge en travers
+                  PIcon { anchors.centerIn: parent; visible: streamRow.muted; text: "\u{F0581}"; font.pixelSize: 15; color: m3.error }
+                  MouseArea {
+                    id: streamMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: if (streamRow.audio) streamRow.audio.muted = !streamRow.muted
+                  }
+                }
+                PText {
+                  x: 40
+                  y: 3
+                  width: parent.width - x - volText.width - 6
+                  text: streamRow.modelData.properties["application.name"] || streamRow.modelData.name
+                  font.pixelSize: 12
+                  elide: Text.ElideRight
+                  color: streamRow.muted ? m3.outline : m3.ink
+                }
+                PText {
+                  id: volText
+                  anchors.right: parent.right
+                  y: 3
+                  text: streamRow.muted ? "muet" : Math.round((streamRow.audio ? streamRow.audio.volume : 0) * 100) + " %"
+                  font.pixelSize: 11
+                  font.features: { "tnum": 1 }
+                  color: m3.inkVariant
+                }
+                Slider {
+                  x: 40
+                  y: 22
+                  width: parent.width - x
+                  from: 0
+                  to: 100
+                  live: true
+                  value: Math.round((streamRow.audio ? streamRow.audio.volume : 0) * 100)
+                  onMoved: function(v) { if (streamRow.audio) streamRow.audio.volume = v / 100 }
+                }
+              }
+            }
+
+            PText {
+              anchors.centerIn: mixer
+              visible: mixer.count === 0
+              text: "Aucune appli ne joue de son"
+              font.pixelSize: 12
+              color: m3.outline
+            }
+          }
+
+          // Caméra : aperçu en direct (Qt Multimedia, en miroir) et réglages V4L2 ; interrupteurs auto en puces,
+          // curseurs des réglages actifs (un réglage manuel n'apparaît que si son « auto » est coupé)
+          Item {
+            width: audioPager.width
+            height: audioPager.height
+            property var flick: camFlick
+
+            Item {
+              width: parent.width
+              height: 34
+              Row {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+                PIcon { text: "\u{F05A0}"; font.pixelSize: 17; color: m3.primary }
+                PText { text: "Caméra"; font.pixelSize: 15; font.weight: Font.DemiBold }
+              }
+              IconButton {
+                anchors.right: parent.right
+                visible: webcam.value.ctrls.some(c => c.value !== c.def)
+                icon: "\u{F099B}"
+                onClicked: panel.run(CC.scripts + "webcam reset", false)
+              }
+            }
+
+            ClippingRectangle {
+              id: camBox
+              y: 42
+              width: parent.width
+              height: Math.round(width * 9 / 16)
+              radius: 16
+              color: m3.surfaceHigh
+
+              QMM.VideoOutput {
+                id: camView
+                anchors.fill: parent
+                fillMode: QMM.VideoOutput.PreserveAspectCrop
+                transform: Scale { origin.x: camView.width / 2; xScale: -1 }
+              }
+              // Clic : agrandit à tout l'îlot (icône plein écran au survol)
+              MouseArea {
+                id: camMouse
+                anchors.fill: parent
+                enabled: mediaDevices.videoInputs.length > 0
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  panel.camFrom = camBox.mapToItem(panel, 0, 0, camBox.width, camBox.height)
+                  panel.camBig = true
+                }
+              }
+              Rectangle {
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 8
+                width: 28
+                height: 28
+                radius: 14
+                color: Qt.rgba(0, 0, 0, 0.45)
+                opacity: camMouse.containsMouse ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+                PIcon { anchors.centerIn: parent; text: "\u{F0293}"; font.pixelSize: 16; color: "white" }
+              }
+              PText {
+                anchors.centerIn: parent
+                width: parent.width - 24
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                visible: text !== ""
+                readonly property string err: camLoader.item ? camLoader.item.camera.errorString : ""
+                text: mediaDevices.videoInputs.length === 0 ? "Aucune caméra" : err
+                font.pixelSize: 12
+                color: err !== "" ? m3.error : m3.outline
+              }
+            }
+            // Caméra créée seulement page Cam affichée : un objet Camera garde sinon /dev/video0 ouvert
+            Loader {
+              id: camLoader
+              active: panel.camShown
+              sourceComponent: Component {
+                QMM.CaptureSession {
+                  videoOutput: camFull.visible ? camFullView : camView
+                  camera: QMM.Camera {
+                    active: true
+                    // Même caméra que les réglages (la BRIO a aussi un nœud infrarouge)
+                    cameraDevice: mediaDevices.videoInputs.find(d => String(d.id) === webcam.value.dev) || mediaDevices.defaultVideoInput
+                    // 1280×720 non compressé (net en grand, pas de MJPEG à décoder) ; 29 = VideoFrameFormat.Format_Jpeg
+                    cameraFormat: {
+                      var all = cameraDevice.videoFormats, l = all.filter(f => f.resolution.width === 1280 && f.resolution.height === 720)
+                      return l.find(f => f.pixelFormat !== 29) || l[0] || all[0]
+                    }
+                  }
+                }
+              }
+            }
+
+            Flickable {
+              id: camFlick
+              y: camBox.y + camBox.height + 12
+              width: parent.width
+              height: parent.height - y
+              clip: true
+              contentHeight: camCol.height
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: contentHeight > height
+
+              Column {
+                id: camCol
+                width: camFlick.width
+                spacing: 8
+
+                Flow {
+                  width: parent.width
+                  spacing: 6
+                  Repeater {
+                    model: ScriptModel { values: webcam.value.ctrls.filter(c => c.type === "bool").map(c => c.id) }
+                    Chip {
+                      required property string modelData
+                      readonly property var c: webcam.value.ctrls.find(x => x.id === modelData) || ({})
+                      label: c.label || ""
+                      on: c.value === 1
+                      onClicked: panel.run(CC.scripts + "webcam set " + modelData + " " + (on ? 0 : 1), false)
+                    }
+                  }
+                }
+
+                Repeater {
+                  // Identifiants seulement : un relevé ne recrée pas le curseur qu'on est en train de tirer
+                  model: ScriptModel { values: webcam.value.ctrls.filter(c => c.type === "int" && !c.inactive).map(c => c.id) }
+                  Item {
+                    id: camCtrl
+                    required property string modelData
+                    readonly property var c: webcam.value.ctrls.find(x => x.id === modelData) || ({ min: 0, max: 1, value: 0 })
+                    width: camCol.width
+                    height: 38
+                    PText { text: camCtrl.c.label || ""; font.pixelSize: 12; color: m3.inkVariant }
+                    PText {
+                      anchors.right: parent.right
+                      readonly property real v: camSlider.shown
+                      text: camCtrl.modelData === "zoom_absolute" ? "\u00D7" + (v / 100).toFixed(1)
+                          : /pan|tilt/.test(camCtrl.modelData) ? Math.round(v / 3600) + "°" : Math.round(v)
+                      font.pixelSize: 12
+                      font.features: { "tnum": 1 }
+                    }
+                    Slider {
+                      id: camSlider
+                      y: 18
+                      width: parent.width
+                      from: camCtrl.c.min
+                      to: camCtrl.c.max
+                      live: true
+                      value: camCtrl.c.value
+                      onMoved: function(v) { panel.run(CC.scripts + "webcam set " + camCtrl.modelData + " " + Math.round(v), false) }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -3105,7 +3415,7 @@ Item {
     Card {
       x: 16
       y: 326
-      width: 369
+      width: 349
       height: parent.height - y - 16
 
       CardTitle {
@@ -3249,9 +3559,9 @@ Item {
     // Bluetooth (natif, BlueZ) : clic = connecter / déconnecter, clic molette = oublier ; icône selon l'appareil, roue pendant la connexion,
     // batterie des appareils qui la remontent
     Card {
-      x: 16 + 369 + 10
+      x: 16 + 349 + 10
       y: 326
-      width: 369
+      width: 349
       height: parent.height - y - 16
 
       CardTitle {
@@ -3601,15 +3911,41 @@ Item {
       }
     }
 
-    // Frame gen lsfg-vk (Lossless Scaling) pour les jeux lancés avec « gamerun %command% » : scripts/gaming réécrit
-    // le profil « ilot » de ~/.config/lsfg-vk/conf.toml, que lsfg-vk relit à chaud (réglages appliqués en pleine partie)
+    // Frame gen lsfg-vk (Lossless Scaling) : scripts/gaming réécrit le profil « ilot » de ~/.config/lsfg-vk/conf.toml,
+    // que lsfg-vk relit à chaud (réglages appliqués en pleine partie). Menu Jeu : tous les jeux lancés avec
+    // « gamerun %command% », ou un seul jeu Steam, reconnu par son appid à son lancement (gamerun ou pas)
     Card {
+      id: fgCard
       x: 16 + 708 + 10
       y: 366
+      z: panel.msMenu === "fgGame" ? 16 : 0
       width: 300
       height: parent.height - y - 16
+      readonly property var games: (steamLib.value.games || []).filter(g => g.state !== "none" && g.appid !== 993090)  // sans Lossless Scaling
+      readonly property string target: gaming.value.target || ""
+      readonly property string targetName: {
+        var g = games.find(g => String(g.appid) === target)
+        return g ? g.name : target !== "" ? "jeu " + target : ""
+      }
 
-      CardTitle { icon: "\u{F0EB5}"; title: "Frame gen"; sub: "lsfg-vk · Lossless Scaling" }
+      CardTitle { icon: "\u{F0EB5}"; title: "Frame gen" }
+      // État réel (scripts/gaming) : active = jeux qui ont pris le profil, stale = jeu ciblé ouvert avant le choix
+      PText {
+        x: 18
+        y: 38
+        width: parent.width - 36 - 56
+        elide: Text.ElideRight
+        readonly property bool live: Array.isArray(gaming.value.active) && gaming.value.active.length > 0
+        readonly property bool stale: Array.isArray(gaming.value.stale) && gaming.value.stale.length > 0
+        text: !gaming.value.fg_ready ? "Lossless Scaling (Steam) manquant"
+            : stale ? "\u25CB Relancer " + fgCard.targetName + " pour l'injecter"
+            : live ? (gaming.value.fg ? "\u25CF Active dans " + gaming.value.active.join(", ") + " · \u00D7" + gaming.value.mult
+                                      : "\u25CB Chargée dans " + gaming.value.active.join(", ") + " · coupée")
+            : fgCard.targetName !== "" ? "En attente de " + fgCard.targetName
+            : "Aucun jeu lancé avec gamerun"
+        font.pixelSize: 12
+        color: !gaming.value.fg_ready ? m3.error : stale ? m3.warning : live && gaming.value.fg ? m3.tertiary : m3.inkVariant
+      }
       Toggle {
         anchors.right: parent.right
         anchors.rightMargin: 16
@@ -3621,9 +3957,9 @@ Item {
 
       Column {
         x: 18
-        y: 66
+        y: 62
         width: parent.width - 36
-        spacing: 12
+        spacing: 8
         opacity: gaming.value.fg && gaming.value.fg_ready ? 1 : 0.45
 
         Behavior on opacity { NumberAnimation { duration: 200 } }
@@ -3693,22 +4029,30 @@ Item {
         }
       }
 
-      PText {
+      // Clic ailleurs dans la carte : referme le menu
+      MouseArea { anchors.fill: parent; visible: panel.msMenu === "fgGame"; z: 15; onClicked: panel.msMenu = "" }
+      // Jeu ciblé : jeux Steam installés (récemment joués d'abord) ; « Tous » = tout jeu lancé avec gamerun
+      Dropdown {
         x: 18
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 14
         width: parent.width - 36
-        wrapMode: Text.WordWrap
-        // État réel : lsfg-vk chargé dans un jeu en cours (scripts/gaming, champ active)
-        readonly property bool live: Array.isArray(gaming.value.active) && gaming.value.active.length > 0
-        text: !gaming.value.fg_ready ? "Installer Lossless Scaling (Steam) pour activer la frame gen"
-            : live ? (gaming.value.fg ? "\u25CF Active dans " + gaming.value.active.join(", ") + " · \u00D7" + gaming.value.mult
-                                      : "\u25CB Chargée dans " + gaming.value.active.join(", ") + " · coupée")
-            : "Aucun jeu lancé avec gamerun %command%"
-        font.pixelSize: 11
-        color: !gaming.value.fg_ready ? m3.error : live && gaming.value.fg ? m3.tertiary : m3.outline
+        height: 30
+        key: "fgGame"
+        title: "Jeu"
+        up: true
+        maxHeight: 264
+        options: {
+          var l = fgCard.games.map(g => [String(g.appid), g.name])
+          if (fgCard.target !== "" && !l.some(o => o[0] === fgCard.target)) l.unshift([fgCard.target, fgCard.targetName])
+          return [["", "Tous (gamerun)"]].concat(l)
+        }
+        selected: fgCard.target !== "" ? [fgCard.target] : []
+        onPicked: function(value) { panel.run(CC.scripts + "gaming target " + (value !== "" ? value : "off"), false) }
       }
     }
+    // Clic ailleurs dans l'onglet : referme le menu Jeu
+    MouseArea { anchors.fill: parent; visible: panel.msMenu === "fgGame"; z: 15; onClicked: panel.msMenu = "" }
 
     // Puissance : par-dessus la carte Performances
     Rectangle {
@@ -6234,7 +6578,15 @@ Item {
         width: 330
         height: parent.height - y - 16
 
-        CardTitle { icon: "\u{F01DA}"; title: "Installés"; sub: panel.modelList.length + " modèles dans Ollama" }
+        CardTitle { icon: "\u{F01DA}"; title: "Installés"; sub: syncProc.running ? "Synchronisation…" : panel.syncStatus || panel.modelList.length + " modèles dans Ollama" }
+        IconButton {
+          x: parent.width - width - 14
+          y: 16
+          icon: "\u{F0450}"
+          active: syncProc.running
+          onClicked: panel.syncModels()
+          RotationAnimation on rotation { running: syncProc.running; loops: Animation.Infinite; from: 0; to: 360; duration: 1000; onStopped: parent.rotation = 0 }
+        }
         PList {
           id: installedList
           x: 8
@@ -6282,7 +6634,15 @@ Item {
         width: parent.width - x - 16
         height: parent.height - y - 16
 
-        CardTitle { icon: "\u{F01DA}"; title: "Bibliothèque Ollama"; sub: "ollama.com" }
+        CardTitle {
+          icon: panel.msBench ? "\u{F0128}" : "\u{F01DA}"
+          title: panel.msBench ? "Benchmark" : panel.msSource === "hf" ? "Hugging Face" : "Bibliothèque Ollama"
+          sub: panel.msBench ? (benchProc.running && panel.benchHfDone ? "epoch.ai · vérification sur Hugging Face…" : "epoch.ai · indice ECI + Hugging Face") : panel.msSource === "hf" ? "huggingface.co · GGUF" : "ollama.com"
+        }
+        IconButton {
+          anchors.right: parent.right; anchors.rightMargin: 56; y: 18; icon: "\u{F0128}"; active: panel.msBench
+          onClicked: { panel.msBench = !panel.msBench; panel.msMenu = ""; if (panel.msBench) panel.searchBench(msInput.text) }
+        }
         IconButton { anchors.right: parent.right; anchors.rightMargin: 16; y: 18; icon: "\u{F0141}"; onClicked: panel.aiView = "hub" }
 
         Rectangle {
@@ -6305,7 +6665,7 @@ Item {
             font.family: m3.font
             font.pixelSize: 13
             clip: true
-            onAccepted: panel.searchModels(text)
+            onAccepted: panel.msBench ? panel.searchBench(text) : panel.searchModels(text)
             Keys.onEscapePressed: focus = false
           }
           PText { x: 18; anchors.verticalCenter: parent.verticalCenter; visible: msInput.text === "" && !msInput.activeFocus; text: "Chercher un modèle (qwen, llama, code…) puis Entrée"; color: m3.outline }
@@ -6315,7 +6675,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             icon: "\u{F0349}"
             active: !panel.msBusy
-            onClicked: panel.searchModels(msInput.text)
+            onClicked: panel.msBench ? panel.searchBench(msInput.text) : panel.searchModels(msInput.text)
           }
         }
 
@@ -6328,39 +6688,192 @@ Item {
           x: 18
           y: 126
           z: 20
+          visible: !panel.msBench
           width: parent.width - 36
           height: 36
           spacing: 8
-          readonly property real cell: (width - 3 * spacing) / 4
+          readonly property real cell: (width - 4 * spacing) / 5
+          readonly property bool ollama: panel.msSource === "ollama"
 
           Dropdown {
-            key: "caps"; title: "Capacités"; multi: true; width: msFilters.cell
+            key: "source"; title: "Source"; width: msFilters.cell
+            options: [["ollama", "Ollama"], ["hf", "Hugging Face"]]
+            selected: [panel.msSource]
+            onPicked: function(v) { panel.msResults = []; panel.msSearched = false; panel.setFilter("msSource", v) }
+          }
+
+          Dropdown {
+            visible: msFilters.ollama; key: "caps"; title: "Capacités"; multi: true; width: msFilters.cell
             options: [["", "Toutes"], ["tools", "Outils"], ["thinking", "Réflexion"], ["vision", "Vision"], ["embedding", "Embedding"]]
             selected: panel.msCaps
             onPicked: function(v) { if (v === "") { panel.msCaps = []; panel.searchModels(msInput.text) } else panel.toggleCap(v) }
           }
           Dropdown {
-            key: "where"; title: "Origine"; width: msFilters.cell
+            visible: msFilters.ollama; key: "where"; title: "Origine"; width: msFilters.cell
             options: [["", "Toutes"], ["local", "Local"], ["cloud", "Cloud"]]
             selected: [panel.msWhere]
             onPicked: function(v) { panel.setFilter("msWhere", v) }
           }
           Dropdown {
-            key: "size"; title: "Taille"; width: msFilters.cell
+            visible: msFilters.ollama; key: "size"; title: "Taille"; width: msFilters.cell
             options: [["", "Toutes"], ["8", "≤ 8 Go"], ["16", "≤ 16 Go"], ["32", "≤ 32 Go"], ["64", "≤ 64 Go"], ["over64", "> 64 Go"]]
             selected: [panel.msSize]
             onPicked: function(v) { panel.setFilter("msSize", v) }
           }
           Dropdown {
             key: "sort"; title: "Tri"; width: msFilters.cell
-            options: [["popular", "Populaires"], ["newest", "Récents"], ["name", "Nom"], ["context", "Contexte"]]
+            options: msFilters.ollama ? [["popular", "Populaires"], ["newest", "Récents"], ["name", "Nom"], ["context", "Contexte"]] : [["popular", "Populaires"], ["newest", "Récents"]]
             selected: [panel.msSort]
             onPicked: function(v) { panel.setFilter("msSort", v) }
           }
         }
 
+        Row {
+          x: 18
+          y: msFilters.y + 3
+          spacing: 8
+          visible: panel.msBench
+          Chip { label: "Modèles ouverts"; on: panel.benchOpen; onClicked: { panel.benchOpen = true; panel.searchBench(msInput.text) } }
+          Chip { label: "Tous"; on: !panel.benchOpen; onClicked: { panel.benchOpen = false; panel.searchBench(msInput.text) } }
+          Item { width: 10; height: 1 }
+          Repeater {
+            model: panel.benchSizes
+            Chip { required property var modelData; required property int index; label: modelData[0]; on: panel.benchSize === index; onClicked: panel.benchSize = index }
+          }
+          Item { width: 10; height: 1 }
+          Chip { label: "Compatibles avec ce PC"; on: panel.benchFit; onClicked: panel.benchFit = !panel.benchFit }
+        }
+
+        PList {
+          id: benchList
+          visible: panel.msBench
+          x: 10
+          y: msFilters.y + msFilters.height + 10
+          width: parent.width - 20
+          height: msProgress.visible ? parent.height - y - 64 : parent.height - y - 10
+          spacing: 8
+          model: panel.benchShown
+
+          delegate: Rectangle {
+            id: benchRow
+            required property var modelData
+            required property int index
+            width: ListView.view.width
+            height: 86
+            radius: 18
+            readonly property var hf: modelData.hf
+            readonly property bool installed: panel.benchInstalled(modelData.name) || (hf && panel.modelList.some(m => m.name.toLowerCase().indexOf(("hf.co/" + hf.repo).toLowerCase()) === 0))
+            color: m3.surfaceHigh
+
+            Rectangle {
+              id: benchDl
+              anchors.right: parent.right
+              anchors.rightMargin: 14
+              anchors.verticalCenter: parent.verticalCenter
+              readonly property bool mine: panel.pulling && benchRow.hf && panel.pullName === "hf.co/" + benchRow.hf.repo + ":" + benchRow.hf.quant
+              visible: !!benchRow.hf && benchRow.hf.fit !== "non" && !benchRow.installed && panel.benchHfDone && !benchProc.running
+              width: dlTxt.implicitWidth + 28
+              height: 32
+              radius: 16
+              color: dlMouse.containsMouse && !panel.pulling ? Qt.lighter(m3.primary, 1.1) : panel.pulling && !mine ? m3.surfaceHighest : m3.primary
+              PText {
+                id: dlTxt
+                anchors.centerIn: parent
+                text: benchDl.mine ? (panel.pullProgress >= 0 ? Math.round(panel.pullProgress * 100) + " %" : "…") : "\u{F01DA}  Installer"
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                color: panel.pulling && !benchDl.mine ? m3.outline : m3.inkPrimary
+              }
+              MouseArea {
+                id: dlMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: panel.pulling ? Qt.ArrowCursor : Qt.PointingHandCursor
+                onClicked: if (!panel.pulling) panel.pullModel("hf.co/" + benchRow.hf.repo + ":" + benchRow.hf.quant)
+              }
+            }
+
+            PText { x: 16; y: 12; width: 26; text: benchRow.index + 1; font.pixelSize: 13; font.weight: Font.DemiBold; color: m3.outline }
+            Column {
+              x: 44
+              y: 12
+              width: parent.width - 60 - (benchDl.visible ? benchDl.width + 14 : 0)
+              spacing: 6
+              Row {
+                width: parent.width
+                spacing: 10
+                PText { text: benchRow.modelData.name; font.pixelSize: 14; font.weight: Font.DemiBold }
+                Rectangle {
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: benchRow.modelData.params != null
+                  width: sizeTxt.implicitWidth + 14; height: 20; radius: 10
+                  color: m3.surfaceHighest
+                  PText { id: sizeTxt; anchors.centerIn: parent; text: benchRow.modelData.params != null ? panel.fmtParams(benchRow.modelData.params) : ""; font.pixelSize: 11; font.weight: Font.DemiBold; color: m3.ink }
+                }
+                PText { anchors.verticalCenter: parent.verticalCenter; text: benchRow.modelData.org + " · " + benchRow.modelData.date + (benchRow.modelData.open ? "" : " · fermé"); font.pixelSize: 11; color: m3.outline }
+                PText { anchors.verticalCenter: parent.verticalCenter; visible: benchRow.installed; text: "✓ installé"; font.pixelSize: 11; font.weight: Font.Medium; color: m3.primary }
+              }
+              // Barre ECI : 100 = plancher arbitraire, le meilleur résultat affiché remplit la barre
+              Row {
+                spacing: 10
+                Rectangle {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: benchRow.width * 0.3
+                  height: 6
+                  radius: 3
+                  color: m3.surfaceHighest
+                  Rectangle { width: Math.max(6, parent.width * Math.max(0, benchRow.modelData.eci - 100) / Math.max(1, panel.benchMax - 100)); height: 6; radius: 3; color: m3.primary }
+                }
+                PText { text: "ECI " + benchRow.modelData.eci.toFixed(0); font.pixelSize: 12; font.weight: Font.Medium; color: m3.primary }
+                Repeater {
+                  model: benchRow.modelData.scores.slice(0, 4)
+                  PText {
+                    required property var modelData
+                    text: modelData[0] + " " + Math.round(modelData[1] * 100) + " %"
+                    font.pixelSize: 12
+                    color: m3.inkVariant
+                  }
+                }
+              }
+              Row {
+                spacing: 6
+                PText { anchors.verticalCenter: parent.verticalCenter; visible: (benchRow.modelData.good || []).length > 0; text: "Bon en"; font.pixelSize: 11; color: m3.outline }
+                Repeater {
+                  model: benchRow.modelData.good || []
+                  Rectangle {
+                    required property var modelData
+                    width: goodTxt.implicitWidth + 14; height: 20; radius: 10
+                    color: Qt.rgba(m3.primary.r, m3.primary.g, m3.primary.b, 0.16)
+                    PText { id: goodTxt; anchors.centerIn: parent; text: parent.modelData; font.pixelSize: 11; font.weight: Font.Medium; color: m3.primary }
+                  }
+                }
+                // Compatibilité (2e passage, Hugging Face) : taille estimée du GGUF face à la VRAM et la RAM de ce PC
+                PText {
+                  anchors.verticalCenter: parent.verticalCenter
+                  leftPadding: (benchRow.modelData.good || []).length > 0 ? 10 : 0
+                  visible: benchRow.modelData.open && panel.benchHfDone && !benchProc.running
+                  readonly property var h: benchRow.hf
+                  readonly property string q: h ? h.quant + (h.gb ? " ≈ " + h.gb.toFixed(h.gb < 10 ? 1 : 0) + " Go" : "") : ""
+                  text: !h ? "Pas de GGUF sur Hugging Face"
+                      : h.fit === "gpu" ? "✓ Tient en VRAM · " + q
+                      : h.fit === "mixte" ? "◐ VRAM + RAM, plus lent · " + q
+                      : h.fit === "non" ? "✗ Trop gros pour ce PC" + (h.gb ? " · " + q : "")
+                      : "? Taille inconnue · " + q
+                  font.pixelSize: 11
+                  font.weight: Font.Medium
+                  color: !h ? m3.outline : h.fit === "gpu" ? m3.primary : h.fit === "non" ? m3.error : m3.inkVariant
+                }
+              }
+            }
+          }
+        }
+        PText { anchors.centerIn: benchList; visible: panel.msBench && benchProc.running && !panel.benchHfDone; text: "Chargement des benchmarks…"; color: m3.inkVariant }
+        PText { anchors.centerIn: benchList; visible: panel.msBench && !benchProc.running && panel.benchError !== ""; width: benchList.width - 40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; text: "⚠ " + panel.benchError; color: m3.error }
+        PText { anchors.centerIn: benchList; visible: panel.msBench && !benchProc.running && panel.benchError === "" && panel.benchShown.length === 0; text: panel.benchResults.length ? "Aucun modèle pour ce filtre" : "Aucun modèle évalué"; color: m3.outline }
+
         PList {
           id: msList
+          visible: !panel.msBench
           x: 10
           y: msFilters.y + msFilters.height + 10
           width: parent.width - 20
@@ -6410,9 +6923,9 @@ Item {
             }
           }
         }
-        PText { anchors.centerIn: msList; visible: panel.msBusy; text: "Recherche…"; color: m3.inkVariant }
-        PText { anchors.centerIn: msList; visible: !panel.msBusy && panel.msError !== ""; width: msList.width - 40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; text: "⚠ " + panel.msError; color: m3.error }
-        PText { anchors.centerIn: msList; visible: !panel.msBusy && panel.msError === "" && panel.msSearched && panel.msResults.length === 0; text: "Aucun modèle trouvé"; color: m3.outline }
+        PText { anchors.centerIn: msList; visible: !panel.msBench && panel.msBusy; text: "Recherche…"; color: m3.inkVariant }
+        PText { anchors.centerIn: msList; visible: !panel.msBench && !panel.msBusy && panel.msError !== ""; width: msList.width - 40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; text: "⚠ " + panel.msError; color: m3.error }
+        PText { anchors.centerIn: msList; visible: !panel.msBench && !panel.msBusy && panel.msError === "" && panel.msSearched && panel.msResults.length === 0; text: "Aucun modèle trouvé"; color: m3.outline }
 
         // Progression de l'installation en cours (partagée avec le panneau de réglages du Chat)
         Column {
@@ -6720,5 +7233,41 @@ Item {
       wheelPause.restart()
     }
     Timer { id: wheelPause; interval: 450 }
+  }
+
+  // Caméra en grand : part du cadre de l'aperçu (camFrom) et s'étend à tout l'îlot ; clic = réduire.
+  // La vidéo est envoyée ici tant que ce cadre est visible (animation de retour comprise)
+  ClippingRectangle {
+    id: camFull
+    property real t: panel.camBig ? 1 : 0
+    Behavior on t { NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
+    z: 300
+    x: panel.camFrom.x + (10 - panel.camFrom.x) * t
+    y: panel.camFrom.y + (10 - panel.camFrom.y) * t
+    width: panel.camFrom.width + (panel.width - 20 - panel.camFrom.width) * t
+    height: panel.camFrom.height + (panel.height - 20 - panel.camFrom.height) * t
+    radius: 16 + 10 * t
+    color: m3.surfaceHigh
+    visible: t > 0
+
+    QMM.VideoOutput {
+      id: camFullView
+      anchors.fill: parent
+      fillMode: QMM.VideoOutput.PreserveAspectCrop
+      transform: Scale { origin.x: camFullView.width / 2; xScale: -1 }
+    }
+    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: panel.camBig = false }
+    Rectangle {
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: 14
+      width: 36
+      height: 36
+      radius: 18
+      color: Qt.rgba(0, 0, 0, 0.45)
+      opacity: camFull.t > 0.95 ? 1 : 0
+      Behavior on opacity { NumberAnimation { duration: 150 } }
+      PIcon { anchors.centerIn: parent; text: "\u{F0294}"; font.pixelSize: 20; color: "white" }
+    }
   }
 }

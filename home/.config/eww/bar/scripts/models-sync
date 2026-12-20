@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Importe dans Ollama les GGUF du cache Hugging Face pas encore importés, puis rafraîchit le catalogue OpenClaw.
+# Sortie : une ligne JSON {imported:[noms], failed:[noms], openclaw:N|null}
+# État : ~/.local/state/omarchy/hf-imported.tsv (chemin<TAB>nom ou chemin<TAB>!échec) pour ne pas réimporter.
+state=~/.local/state/omarchy/hf-imported.tsv
+touch "$state"
+imported=() failed=()
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+while IFS= read -r f; do
+  # Add-ons d'un modèle (pas des modèles) et morceaux de GGUF découpés : ignorés
+  case "$f" in */engram/*|*/dflash*|*/mmproj*|*/mtp-*|*-0000[0-9]-of-*) continue ;; esac
+  grep -qF "$f	" "$state" && continue
+  name=$(basename "$f" .gguf | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._\n-' '-')
+  printf 'FROM %s\n' "$f" > "$tmp/Modelfile"
+  if ollama create "$name" -f "$tmp/Modelfile" >/dev/null 2>&1 \
+     && curl -s --max-time 120 localhost:11434/api/show -d "{\"model\":\"$name\"}" | jq -e '.model_info["tokenizer.ggml.model"]' >/dev/null; then
+    imported+=("$name"); printf '%s\t%s\n' "$f" "$name" >> "$state"
+  else
+    ollama rm "$name" >/dev/null 2>&1
+    failed+=("$name"); printf '%s\t!\n' "$f" >> "$state"
+  fi
+done < <(find -L ~/.cache/huggingface/hub -path '*/snapshots/*' -name '*.gguf' 2>/dev/null)
+
+n=$(openclaw models list --refresh 2>/dev/null | grep -c '^ollama/') || n=null
+jq -cn --argjson n "${n:-null}" '{imported: $ARGS.positional[0:($i|tonumber)], failed: $ARGS.positional[($i|tonumber):], openclaw: $n}' \
+  --arg i "${#imported[@]}" --args "${imported[@]}" "${failed[@]}"

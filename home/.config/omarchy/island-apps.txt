@@ -8,4 +8,5 @@ discord
 obsidian
 com.obsproject.Studio
 com.github.PintaProject.Pinta
-@Jeux|nx2navi-ocarina|Kerbal Space Program|Assassin's Creed Black Flag Resynced|HELLDIVERS 2|rsi launcher.exe|r2modman|HITMAN World of Assassination|ULTRAKILL|X4 Foundations|Sea of Thieves|Overwatch|No Man's Sky|Void Crew|Jump Space|Cyberpunk 2077|Battlefield 4|Lethal Company|minecraft-launcher|steam|Garry's Mod|spirit-tracks|gta6|gta6-native|neon-bay
+@Jeux|nx2navi-ocarina|Kerbal Space Program|Assassin's Creed Black Flag Resynced|HELLDIVERS 2|rsi launcher.exe|r2modman|HITMAN World of Assassination|ULTRAKILL|X4 Foundations|Sea of Thieves|Overwatch|No Man's Sky|Void Crew|Jump Space|Cyberpunk 2077|Battlefield 4|Lethal Company|minecraft-launcher|steam|Garry's Mod|spirit-tracks|gta6|gta6-native|neon-bay-godot|ile-atelier|seuils|vent-sale
+spotify-dl

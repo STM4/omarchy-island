@@ -25,7 +25,7 @@ PATHS=(
 EXCLUDES=(--exclude='*.bak*' --exclude='.git' --exclude='*.log')
 
 DEPS=(jq cava playerctl libpulse wireplumber networkmanager bluez-utils lm_sensors socat libnotify rsync zenity curl python grim)
-OPTDEPS="ollama (onglet Chat), docker (recherche SearXNG des agents), nvme-cli (températures SSD), lsfg-vk (Frame gen, AUR)"
+OPTDEPS="ollama (onglet Chat), docker (recherche SearXNG des agents), nvme-cli (températures SSD), lsfg-vk (Frame gen, AUR), qt6-multimedia-ffmpeg + v4l-utils (page Cam)"
 
 # Bloc `bar` de l'îlot : barre réduite à la pilule cc-island au centre
 ISLAND_BAR='{"id":"satoum.bar","position":"top","transparent":false,"centerAnchor":"cc-island",
