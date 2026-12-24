@@ -5,6 +5,7 @@ import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pipewire
+import Quickshell.Services.UPower
 import Quickshell.Networking
 import Quickshell.Bluetooth
 import Quickshell.Widgets
@@ -1251,8 +1252,9 @@ Item {
   }
 
   // Durée depuis `start` (epoch) : « 42 min », « 1 h 05 »
-  function since(start) {
-    var s = Math.max(0, Math.floor(now.getTime() / 1000) - start), m = Math.floor(s % 3600 / 60)
+  function since(start) { return duration(Math.max(0, Math.floor(now.getTime() / 1000) - start)) }
+  function duration(s) {
+    var m = Math.floor(s % 3600 / 60)
     return s < 3600 ? m + " min" : Math.floor(s / 3600) + " h " + (m < 10 ? "0" : "") + m
   }
 
@@ -2887,10 +2889,79 @@ Item {
       }
     }
 
+    // Batterie (UPower), PC portables seulement : niveau, état, puissance, profil d'alimentation
+    Card {
+      id: batteryCard
+      readonly property var b: UPower.displayDevice
+      readonly property bool charging: b.state === UPowerDeviceState.Charging
+      readonly property bool discharging: b.state === UPowerDeviceState.Discharging
+      readonly property color tint: b.percentage <= 0.2 && !charging ? m3.error : m3.primary
+      x: 16
+      y: 326
+      width: 604
+      height: 92
+      // isLaptopBattery écarte les souris, casques et onduleurs
+      visible: b.isPresent && b.isLaptopBattery
+
+      PIcon {
+        x: 18
+        y: 18
+        text: batteryCard.charging ? "\u{F0084}" : panel.batteryIcon(batteryCard.b.percentage)
+        font.pixelSize: 34
+        color: batteryCard.tint
+      }
+      Column {
+        x: 62
+        y: 14
+        width: profileRow.x - x - 12
+        PText {
+          text: Math.round(batteryCard.b.percentage * 100) + " %"
+                + (Math.abs(batteryCard.b.changeRate) >= 0.1 ? " · " + Math.abs(batteryCard.b.changeRate).toFixed(1).replace(".", ",") + " W" : "")
+          font.pixelSize: 17
+          font.weight: Font.DemiBold
+        }
+        PText {
+          width: parent.width
+          text: batteryCard.charging ? "En charge" + (batteryCard.b.timeToFull > 0 ? " · pleine dans " + panel.duration(batteryCard.b.timeToFull) : "")
+              : batteryCard.discharging ? "Sur batterie" + (batteryCard.b.timeToEmpty > 0 ? " · reste " + panel.duration(batteryCard.b.timeToEmpty) : "")
+              : batteryCard.b.state === UPowerDeviceState.FullyCharged ? "Chargée" : UPower.onBattery ? "Sur batterie" : "Sur secteur"
+          font.pixelSize: 12
+          color: m3.inkVariant
+          elide: Text.ElideRight
+        }
+      }
+      // omarchy-powerprofiles-set retient le choix séparément sur batterie et sur secteur
+      Row {
+        id: profileRow
+        anchors.right: parent.right
+        anchors.rightMargin: 16
+        y: 20
+        spacing: 6
+        Repeater {
+          model: panel.powerProfiles.filter(o => o.id !== "performance" || PowerProfiles.hasPerformanceProfile)
+          Chip {
+            required property var modelData
+            label: modelData.label
+            on: PowerProfiles.profile === ({ "power-saver": PowerProfile.PowerSaver, "balanced": PowerProfile.Balanced, "performance": PowerProfile.Performance })[modelData.id]
+            onClicked: panel.run("omarchy-powerprofiles-set autodetect " + modelData.id, false)
+          }
+        }
+      }
+      Rectangle {
+        x: 18
+        y: 70
+        width: parent.width - 36
+        height: 6
+        radius: 3
+        color: m3.surfaceHighest
+        Rectangle { width: Math.max(6, parent.width * batteryCard.b.percentage); height: 6; radius: 3; color: batteryCard.tint }
+      }
+    }
+
     // Notifications (historique de satoum.notifications)
     Card {
       x: 16
-      y: 326
+      y: batteryCard.visible ? batteryCard.y + batteryCard.height + 10 : 326
       width: 604
       height: parent.height - y - 16
 
